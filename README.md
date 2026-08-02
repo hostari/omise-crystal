@@ -1,6 +1,6 @@
-# Omise PromptPay for Crystal
+# Omise for Crystal
 
-A minimal, dependency-free Crystal client for creating and verifying Omise PromptPay charges. It pins the Omise API contract to `2019-05-29` and supports Crystal `~> 1.19.2`.
+A minimal, dependency-free Crystal client for Omise hosted checkout and PromptPay charges. It pins the Omise API contract to `2019-05-29` and supports Crystal `~> 1.19.2`.
 
 ## Installation
 
@@ -19,6 +19,36 @@ Then run `shards install` and require it:
 ```crystal
 require "omise"
 ```
+
+## Create a hosted Checkout Session
+
+`create_checkout_session` wraps the Omise Links API in a Stripe Checkout-like interface. Create it on your server with the secret key, then redirect the customer to `session.url`:
+
+```crystal
+client = Omise::Client.new(
+  public_key: ENV["OMISE_PUBLIC_KEY"],
+  secret_key: ENV["OMISE_SECRET_KEY"]
+)
+
+session = client.create_checkout_session(
+  10_000_i64, # THB 100.00 in the currency's minor unit
+  currency: "THB",
+  title: "Order #42",
+  description: "One game server",
+  idempotency_key: "checkout-order-42-attempt-1"
+)
+
+# In your framework's authenticated, CSRF-protected POST action:
+response.redirect session.url
+```
+
+The returned `Omise::CheckoutSession` exposes `id`, `url` (an alias for Omise's `payment_uri`), `amount`, `currency`, `used`, `multiple`, `title`, and `description`. Sessions are created as single-use links (`multiple=false`). The client validates the response fields and only accepts an HTTPS checkout URL on the exact `link.omise.co` host with no userinfo or nonstandard port.
+
+Use a fresh per-attempt idempotency key when a customer starts a new checkout; reuse the same key only to retry the exact same request. The shard accepts three-letter currency codes and normalizes them to lowercase for Omise, but availability still depends on your Omise account and country.
+
+Omise Links are the hosted-page equivalent of Checkout Sessions, not a complete emulation of Stripe Checkout: they do not provide Stripe-style `success_url`/`cancel_url` behavior. Treat completion as asynchronous, persist the returned Link ID with your local order, reconcile the resulting provider charge against that association, and fulfill idempotently.
+
+The shard's included `Omise::Event` and `Omise::Verifier` currently handle **PromptPay charge completion only**. They do not verify arbitrary card or other payment-method charges created through a hosted Link. If your Link enables non-PromptPay methods, handle those completion events with an application-level integration that retrieves and verifies the authoritative charge before fulfillment; do not pass them to the PromptPay verifier.
 
 ## Create a PromptPay charge
 

@@ -33,6 +33,11 @@ private def event_json(charge = charge_json, key = "charge.complete") : String
   %({"id":"evnt_test","object":"event","key":"#{key}","data":#{charge}})
 end
 
+private def link_json(id = "link_test", amount = 100_00_i64, currency = "thb",
+                      payment_uri = "https://link.omise.co/ABC123") : String
+  %({"id":"#{id}","object":"link","amount":#{amount},"currency":"#{currency}","used":false,"multiple":false,"title":"Order #42","description":"Hosted checkout","payment_uri":"#{payment_uri}"})
+end
+
 describe Omise::HTTPTransport do
   it "enforces its configurable response body cap" do
     server = TCPServer.new("127.0.0.1", 0)
@@ -94,6 +99,91 @@ describe Omise::HTTPTransport do
 end
 
 describe Omise::Client do
+  it "creates a Stripe-like hosted checkout session through Omise Links" do
+    transport = FakeTransport.new
+    transport.enqueue(200, link_json)
+    client = Omise::Client.new("pk", "skey_test", transport: transport)
+
+    session = client.create_checkout_session(
+      100_00_i64,
+      title: "Order #42",
+      description: "Hosted checkout",
+      idempotency_key: "checkout-order-42-attempt-1"
+    )
+
+    session.id.should eq("link_test")
+    session.url.should eq("https://link.omise.co/ABC123")
+    session.amount.should eq(100_00_i64)
+    session.currency.should eq("thb")
+
+    transport.requests.size.should eq(1)
+    request = transport.requests.first
+    request.method.should eq("POST")
+    request.uri.to_s.should eq("https://api.omise.co/links")
+    request.headers["Authorization"].should eq(basic("skey_test"))
+    request.headers["Idempotency-Key"].should eq("checkout-order-42-attempt-1")
+    params = URI::Params.parse(request.body.not_nil!)
+    params["amount"].should eq("10000")
+    params["currency"].should eq("thb")
+    params["title"].should eq("Order #42")
+    params["description"].should eq("Hosted checkout")
+    params["multiple"].should eq("false")
+  end
+
+  it "supports other three-letter currencies for hosted checkout sessions" do
+    transport = FakeTransport.new
+    transport.enqueue(200, link_json(amount: 100_i64, currency: "jpy"))
+    session = Omise::Client.new("pk", "sk", transport: transport).create_checkout_session(
+      100_i64,
+      currency: "jpy",
+      title: "Order #42",
+      description: "Hosted checkout"
+    )
+    session.currency.should eq("jpy")
+    transport.requests.size.should eq(1)
+    URI::Params.parse(transport.requests.first.body.not_nil!)["currency"].should eq("jpy")
+  end
+
+  it "rejects invalid checkout input before transport" do
+    transport = FakeTransport.new
+    client = Omise::Client.new("pk", "sk", transport: transport)
+    expect_raises(ArgumentError, /amount/) { client.create_checkout_session(0_i64, title: "Order", description: "Checkout") }
+    expect_raises(ArgumentError, /currency/) { client.create_checkout_session(1_i64, currency: "US", title: "Order", description: "Checkout") }
+    expect_raises(ArgumentError, /title/) { client.create_checkout_session(1_i64, title: " ", description: "Checkout") }
+    expect_raises(ArgumentError, /description/) { client.create_checkout_session(1_i64, title: "Order", description: " ") }
+    expect_raises(ArgumentError, /idempotency_key/) do
+      client.create_checkout_session(1_i64, title: "Order", description: "Checkout", idempotency_key: " ")
+    end
+    transport.requests.should be_empty
+  end
+
+  it "rejects semantically inconsistent or unsafe checkout responses" do
+    {
+      "object"        => link_json.sub(%("object":"link"), %("object":"charge")),
+      "amount"        => link_json(amount: 99_i64),
+      "currency"      => link_json(currency: "USD"),
+      "title"         => link_json.sub(%("title":"Order #42"), %("title":"Other")),
+      "description"   => link_json.sub(%("description":"Hosted checkout"), %("description":"Other")),
+      "multiple"      => link_json.sub(%("multiple":false), %("multiple":true)),
+      "ID"            => link_json(id: " "),
+      "HTTPS"         => link_json(payment_uri: "http://link.omise.co/ABC123"),
+      "provider host" => link_json(payment_uri: "https://link.omise.co.evil.test/ABC123"),
+      "userinfo"      => link_json(payment_uri: "https://user@link.omise.co/ABC123"),
+      "port"          => link_json(payment_uri: "https://link.omise.co:444/ABC123"),
+      "checkout path" => link_json(payment_uri: "https://link.omise.co/"),
+    }.each do |field, json|
+      transport = FakeTransport.new
+      transport.enqueue(200, json)
+      expect_raises(Omise::ResponseError, /#{field}/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_checkout_session(
+          100_00_i64,
+          title: "Order #42",
+          description: "Hosted checkout"
+        )
+      end
+    end
+  end
+
   it "creates a PromptPay source and charge with the required requests" do
     transport = FakeTransport.new
     transport.enqueue(200, source_json)
@@ -112,7 +202,7 @@ describe Omise::Client do
     source_request.headers["Authorization"].should eq(basic("pkey_test"))
     source_request.headers["Content-Type"].should eq("application/x-www-form-urlencoded")
     source_request.headers["Omise-Version"].should eq("2019-05-29")
-    source_request.headers["User-Agent"].should contain("omise-crystal/0.1.0")
+    source_request.headers["User-Agent"].should contain("omise-crystal/0.2.0")
     URI::Params.parse(source_request.body.not_nil!)["amount"].should eq("10000")
     URI::Params.parse(source_request.body.not_nil!)["currency"].should eq("THB")
     URI::Params.parse(source_request.body.not_nil!)["type"].should eq("promptpay")
