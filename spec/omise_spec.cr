@@ -33,9 +33,10 @@ private def event_json(charge = charge_json, key = "charge.complete") : String
   %({"id":"evnt_test","object":"event","key":"#{key}","data":#{charge}})
 end
 
-private def link_json(id = "link_test", amount = 100_00_i64, currency = "thb",
-                      payment_uri = "https://link.omise.co/ABC123") : String
-  %({"id":"#{id}","object":"link","amount":#{amount},"currency":"#{currency}","used":false,"multiple":false,"title":"Order #42","description":"Hosted checkout","payment_uri":"#{payment_uri}"})
+private def payment_link_json(id = 12_840_i64, team_id = 3_388_i64, amount = 100_00_i64,
+                              currency = "THB", transaction_url = "https://linksplus.omise.co/ABC123",
+                              name = "Order #42", multiple_usage = false) : String
+  %({"object":"link","id":#{id},"team_id":#{team_id},"created_by":null,"name":"#{name}","state":"active","status":"active","amount":#{amount},"currency":"#{currency}","multiple_usage":#{multiple_usage},"transaction_url":"#{transaction_url}","transaction_id":"ABC123","features":{},"returnUrl":"https://merchant.example/payment-status"})
 end
 
 describe Omise::HTTPTransport do
@@ -98,92 +99,128 @@ describe Omise::HTTPTransport do
   end
 end
 
-describe Omise::Client do
-  it "creates a Stripe-like hosted checkout session through Omise Links" do
+describe Omise::PaymentLinksClient do
+  it "creates a Stripe-like session through the documented Payment Links+ API" do
     transport = FakeTransport.new
-    transport.enqueue(200, link_json)
-    client = Omise::Client.new("pk", "skey_test", transport: transport)
+    transport.enqueue(200, payment_link_json)
+    client = Omise::PaymentLinksClient.new("linksplus_test_key", transport: transport)
 
     session = client.create_checkout_session(
-      100_00_i64,
-      title: "Order #42",
-      description: "Hosted checkout",
-      idempotency_key: "checkout-order-42-attempt-1"
+      template_id: 3_672_i64,
+      team_id: 3_388_i64,
+      amount: 100_00_i64,
+      name: "Order #42",
+      currency: "thb",
+      multiple_usage: false,
+      features: {"Type" => "School Bags"},
+      custom_webhook: "https://merchant.example/omise-webhook",
+      return_url: "https://merchant.example/payment-status"
     )
 
-    session.id.should eq("link_test")
-    session.url.should eq("https://link.omise.co/ABC123")
+    session.id.should eq(12_840_i64)
+    session.url.should eq("https://linksplus.omise.co/ABC123")
     session.amount.should eq(100_00_i64)
-    session.currency.should eq("thb")
+    session.currency.should eq("THB")
+    session.multiple_usage.should be_false
 
     transport.requests.size.should eq(1)
     request = transport.requests.first
     request.method.should eq("POST")
-    request.uri.to_s.should eq("https://api.omise.co/links")
-    request.headers["Authorization"].should eq(basic("skey_test"))
-    request.headers["Idempotency-Key"].should eq("checkout-order-42-attempt-1")
+    request.uri.to_s.should eq("https://linksplus-api.omise.co/external/links")
+    request.headers["Authorization"].should eq("linksplus_test_key")
+    request.headers["Authorization"].should_not start_with("Basic ")
+    request.headers["Content-Type"].should eq("application/x-www-form-urlencoded")
+    request.headers.has_key?("Omise-Version").should be_false
     params = URI::Params.parse(request.body.not_nil!)
+    params["template_id"].should eq("3672")
+    params["team_id"].should eq("3388")
     params["amount"].should eq("10000")
-    params["currency"].should eq("thb")
-    params["title"].should eq("Order #42")
-    params["description"].should eq("Hosted checkout")
-    params["multiple"].should eq("false")
+    params["currency"].should eq("THB")
+    params["name"].should eq("Order #42")
+    params["features[Type]"].should eq("School Bags")
+    params["multiple_usage"].should eq("false")
+    params["custom_webhook"].should eq("https://merchant.example/omise-webhook")
+    params["returnUrl"].should eq("https://merchant.example/payment-status")
   end
 
-  it "supports other three-letter currencies for hosted checkout sessions" do
+  it "preserves template currency and usage defaults when optional fields are omitted" do
     transport = FakeTransport.new
-    transport.enqueue(200, link_json(amount: 100_i64, currency: "jpy"))
-    session = Omise::Client.new("pk", "sk", transport: transport).create_checkout_session(
-      100_i64,
-      currency: "jpy",
-      title: "Order #42",
-      description: "Hosted checkout"
+    transport.enqueue(200, payment_link_json(currency: "JPY", multiple_usage: true))
+    session = Omise::PaymentLinksClient.new("key", transport: transport).create_checkout_session(
+      template_id: 3_672_i64,
+      team_id: 3_388_i64,
+      amount: 100_00_i64,
+      name: "Order #42"
     )
-    session.currency.should eq("jpy")
-    transport.requests.size.should eq(1)
-    URI::Params.parse(transport.requests.first.body.not_nil!)["currency"].should eq("jpy")
+
+    session.currency.should eq("JPY")
+    session.multiple_usage.should be_true
+    params = URI::Params.parse(transport.requests.first.body.not_nil!)
+    params.has_key?("currency").should be_false
+    params.has_key?("multiple_usage").should be_false
   end
 
   it "rejects invalid checkout input before transport" do
     transport = FakeTransport.new
-    client = Omise::Client.new("pk", "sk", transport: transport)
-    expect_raises(ArgumentError, /amount/) { client.create_checkout_session(0_i64, title: "Order", description: "Checkout") }
-    expect_raises(ArgumentError, /currency/) { client.create_checkout_session(1_i64, currency: "US", title: "Order", description: "Checkout") }
-    expect_raises(ArgumentError, /title/) { client.create_checkout_session(1_i64, title: " ", description: "Checkout") }
-    expect_raises(ArgumentError, /description/) { client.create_checkout_session(1_i64, title: "Order", description: " ") }
-    expect_raises(ArgumentError, /idempotency_key/) do
-      client.create_checkout_session(1_i64, title: "Order", description: "Checkout", idempotency_key: " ")
+    client = Omise::PaymentLinksClient.new("key", transport: transport)
+    expect_raises(ArgumentError, /template_id/) { client.create_checkout_session(template_id: 0_i64, team_id: 1_i64, amount: 1_i64, name: "Order") }
+    expect_raises(ArgumentError, /team_id/) { client.create_checkout_session(template_id: 1_i64, team_id: 0_i64, amount: 1_i64, name: "Order") }
+    expect_raises(ArgumentError, /amount/) { client.create_checkout_session(template_id: 1_i64, team_id: 1_i64, amount: 0_i64, name: "Order") }
+    expect_raises(ArgumentError, /name/) { client.create_checkout_session(template_id: 1_i64, team_id: 1_i64, amount: 1_i64, name: " ") }
+    expect_raises(ArgumentError, /currency/) { client.create_checkout_session(template_id: 1_i64, team_id: 1_i64, amount: 1_i64, name: "Order", currency: "US") }
+    expect_raises(ArgumentError, /custom_webhook/) do
+      client.create_checkout_session(template_id: 1_i64, team_id: 1_i64, amount: 1_i64, name: "Order", custom_webhook: "http://merchant.example/hook")
+    end
+    expect_raises(ArgumentError, /return_url/) do
+      client.create_checkout_session(template_id: 1_i64, team_id: 1_i64, amount: 1_i64, name: "Order", return_url: "https://user@merchant.example/return")
     end
     transport.requests.should be_empty
   end
 
-  it "rejects semantically inconsistent or unsafe checkout responses" do
+  it "rejects inconsistent or unsafe Payment Links+ responses" do
     {
-      "object"        => link_json.sub(%("object":"link"), %("object":"charge")),
-      "amount"        => link_json(amount: 99_i64),
-      "currency"      => link_json(currency: "USD"),
-      "title"         => link_json.sub(%("title":"Order #42"), %("title":"Other")),
-      "description"   => link_json.sub(%("description":"Hosted checkout"), %("description":"Other")),
-      "multiple"      => link_json.sub(%("multiple":false), %("multiple":true)),
-      "ID"            => link_json(id: " "),
-      "HTTPS"         => link_json(payment_uri: "http://link.omise.co/ABC123"),
-      "provider host" => link_json(payment_uri: "https://link.omise.co.evil.test/ABC123"),
-      "userinfo"      => link_json(payment_uri: "https://user@link.omise.co/ABC123"),
-      "port"          => link_json(payment_uri: "https://link.omise.co:444/ABC123"),
-      "checkout path" => link_json(payment_uri: "https://link.omise.co/"),
+      "object"         => payment_link_json.sub(%("object":"link"), %("object":"charge")),
+      "team_id"        => payment_link_json(team_id: 99_i64),
+      "amount"         => payment_link_json(amount: 99_i64),
+      "currency"       => payment_link_json(currency: "USD"),
+      "name"           => payment_link_json(name: "Other"),
+      "multiple_usage" => payment_link_json(multiple_usage: true),
+      "ID"             => payment_link_json(id: 0_i64),
+      "active"         => payment_link_json.sub(%("status":"active"), %("status":"expired")),
+      "HTTPS"          => payment_link_json(transaction_url: "http://linksplus.omise.co/ABC123"),
+      "provider host"  => payment_link_json(transaction_url: "https://linksplus.omise.co.evil.test/ABC123"),
+      "userinfo"       => payment_link_json(transaction_url: "https://user@linksplus.omise.co/ABC123"),
+      "port"           => payment_link_json(transaction_url: "https://linksplus.omise.co:444/ABC123"),
+      "checkout path"  => payment_link_json(transaction_url: "https://linksplus.omise.co/"),
     }.each do |field, json|
       transport = FakeTransport.new
       transport.enqueue(200, json)
       expect_raises(Omise::ResponseError, /#{field}/) do
-        Omise::Client.new("pk", "sk", transport: transport).create_checkout_session(
-          100_00_i64,
-          title: "Order #42",
-          description: "Hosted checkout"
+        Omise::PaymentLinksClient.new("key", transport: transport).create_checkout_session(
+          template_id: 3_672_i64,
+          team_id: 3_388_i64,
+          amount: 100_00_i64,
+          name: "Order #42",
+          currency: "THB",
+          multiple_usage: false
         )
       end
     end
   end
 
+  it "redacts its API key and validates its API base" do
+    client = Omise::PaymentLinksClient.new("linksplus_super_secret")
+    client.inspect.should_not contain("linksplus_super_secret")
+    client.inspect.should contain("[REDACTED]")
+    expect_raises(ArgumentError, /HTTPS/) do
+      Omise::PaymentLinksClient.new("key", api_base: "http://linksplus-api.omise.co")
+    end
+    local = Omise::PaymentLinksClient.new("key", api_base: "http://127.0.0.1:3000", allow_insecure_api_base: true)
+    local.api_base.should eq("http://127.0.0.1:3000")
+  end
+end
+
+describe Omise::Client do
   it "creates a PromptPay source and charge with the required requests" do
     transport = FakeTransport.new
     transport.enqueue(200, source_json)
@@ -202,7 +239,7 @@ describe Omise::Client do
     source_request.headers["Authorization"].should eq(basic("pkey_test"))
     source_request.headers["Content-Type"].should eq("application/x-www-form-urlencoded")
     source_request.headers["Omise-Version"].should eq("2019-05-29")
-    source_request.headers["User-Agent"].should contain("omise-crystal/0.2.0")
+    source_request.headers["User-Agent"].should contain("omise-crystal/#{Omise::VERSION}")
     URI::Params.parse(source_request.body.not_nil!)["amount"].should eq("10000")
     URI::Params.parse(source_request.body.not_nil!)["currency"].should eq("THB")
     URI::Params.parse(source_request.body.not_nil!)["type"].should eq("promptpay")

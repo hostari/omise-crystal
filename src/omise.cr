@@ -4,7 +4,7 @@ require "json"
 require "uri"
 
 module Omise
-  VERSION     = "0.2.0"
+  VERSION     = "0.3.0"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -138,24 +138,30 @@ module Omise
     end
   end
 
-  # An Omise Link exposed as a Stripe-like hosted Checkout Session. Omise calls
-  # the redirect target `payment_uri`; `url` provides the familiar Checkout
-  # Session-style name to application code.
+  # A Payment Links+ link exposed as a Stripe-like Checkout Session. Omise calls
+  # the hosted redirect target `transaction_url`; `url` provides the familiar
+  # Checkout Session-style name to application code.
   class CheckoutSession
     include JSON::Serializable
 
-    getter id : String
+    getter id : Int64
     getter object : String
+    getter team_id : Int64
+    getter created_by : Int64?
+    getter name : String
+    getter state : String
+    getter status : String
     getter amount : Int64
     getter currency : String
-    getter used : Bool
-    getter multiple : Bool
-    getter title : String
-    getter description : String
-    getter payment_uri : String
+    getter multiple_usage : Bool
+    getter transaction_url : String
+    getter transaction_id : String
+    getter features : Hash(String, String)
+    @[JSON::Field(key: "returnUrl")]
+    getter return_url : String?
 
     def url : String
-      payment_uri
+      transaction_url
     end
   end
 
@@ -188,8 +194,6 @@ module Omise
   end
 
   class Client
-    CHECKOUT_HOST = "link.omise.co"
-
     getter api_base : String
 
     @transport : Transport
@@ -232,37 +236,6 @@ module Omise
       charge = post_form("/charges", charge_params, @secret_key, Charge, "charge response")
       validate_created_charge(charge, amount, source.id)
       charge
-    end
-
-    # Creates an Omise-hosted payment page, analogous to a Stripe Checkout
-    # Session. Redirect the customer to the returned session.url. Completion is
-    # asynchronous and must still be reconciled through Omise events/charges.
-    def create_checkout_session(amount : Int64, *, currency : String = "THB",
-                                title : String, description : String,
-                                idempotency_key : String? = nil) : CheckoutSession
-      raise ArgumentError.new("amount must be positive") unless amount > 0
-      normalized_currency = currency.strip.downcase
-      unless normalized_currency.matches?(/\A[a-z]{3}\z/)
-        raise ArgumentError.new("currency must be a three-letter ISO currency code")
-      end
-      raise ArgumentError.new("title must not be empty") if title.strip.empty?
-      raise ArgumentError.new("description must not be empty") if description.strip.empty?
-
-      headers = HTTP::Headers.new
-      if key = idempotency_key
-        validate_idempotency_key(key)
-        headers["Idempotency-Key"] = key
-      end
-
-      params = URI::Params.new
-      params.add("amount", amount.to_s)
-      params.add("currency", normalized_currency)
-      params.add("title", title)
-      params.add("description", description)
-      params.add("multiple", "false")
-      session = post_form("/links", params, @secret_key, CheckoutSession, "checkout session response", headers)
-      validate_checkout_session(session, amount, normalized_currency, title, description)
-      session
     end
 
     def retrieve_charge(id : String) : Charge
@@ -349,17 +322,124 @@ module Omise
       charge.promptpay_qr_uri
     end
 
-    private def validate_checkout_session(session : CheckoutSession, amount : Int64, currency : String,
-                                          title : String, description : String) : Nil
-      validate_field("checkout session response", "object", session.object, "link")
-      validate_field("checkout session response", "amount", session.amount, amount)
-      validate_field("checkout session response", "currency", session.currency.downcase, currency)
-      validate_field("checkout session response", "title", session.title, title)
-      validate_field("checkout session response", "description", session.description, description)
-      validate_field("checkout session response", "multiple", session.multiple, false)
-      raise ResponseError.new("checkout session response ID must not be empty") if session.id.strip.empty?
+    private def validate_field(context : String, field : String, actual : T, expected : T) : Nil forall T
+      unless actual == expected
+        raise ResponseError.new("#{context} #{field} must be #{expected}, got #{actual}")
+      end
+    end
 
-      uri = URI.parse(session.payment_uri)
+    private def raise_api_error(response : Response) : NoReturn
+      envelope = ErrorEnvelope.from_json(response.body)
+      raise APIError.new(response.status, response.body, envelope.code, envelope.location, envelope.details)
+    rescue ex : JSON::ParseException
+      raise APIError.new(response.status, response.body)
+    rescue ex : JSON::SerializableError
+      raise APIError.new(response.status, response.body)
+    end
+  end
+
+  # Client for Omise Payment Links+, which uses a separate API key, hostname,
+  # and authentication scheme from the core Omise API.
+  class PaymentLinksClient
+    CHECKOUT_HOST = "linksplus.omise.co"
+
+    getter api_base : String
+
+    @api_key : String
+    @transport : Transport
+
+    def initialize(@api_key : String,
+                   api_base : String = "https://linksplus-api.omise.co",
+                   @transport : Transport = HTTPTransport.new,
+                   allow_insecure_api_base : Bool = false)
+      raise ArgumentError.new("api_key must not be empty") if @api_key.strip.empty?
+      @api_base = validate_api_base(api_base, allow_insecure_api_base)
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<Omise::PaymentLinksClient api_base="
+      @api_base.inspect(io)
+      io << " api_key=[REDACTED]>"
+    end
+
+    # Creates a Payment Links+ hosted payment page. The API key, team ID, and
+    # template ID are available from the Payment Links+ dashboard.
+    def create_checkout_session(*, template_id : Int64, team_id : Int64,
+                                amount : Int64, name : String,
+                                currency : String? = nil,
+                                features : Hash(String, String)? = nil,
+                                multiple_usage : Bool? = nil,
+                                custom_webhook : String? = nil,
+                                return_url : String? = nil) : CheckoutSession
+      raise ArgumentError.new("template_id must be positive") unless template_id > 0
+      raise ArgumentError.new("team_id must be positive") unless team_id > 0
+      raise ArgumentError.new("amount must be positive") unless amount > 0
+      raise ArgumentError.new("name must not be empty") if name.strip.empty?
+      normalized_currency = currency.try do |value|
+        normalized = value.strip.upcase
+        unless normalized.matches?(/\A[A-Z]{3}\z/)
+          raise ArgumentError.new("currency must be a three-letter ISO currency code")
+        end
+        normalized
+      end
+      validate_https_url(custom_webhook, "custom_webhook") if custom_webhook
+      validate_https_url(return_url, "return_url") if return_url
+
+      params = URI::Params.new
+      params.add("template_id", template_id.to_s)
+      params.add("team_id", team_id.to_s)
+      params.add("name", name)
+      params.add("currency", normalized_currency) if normalized_currency
+      params.add("amount", amount.to_s)
+      features.try &.each do |key, value|
+        raise ArgumentError.new("feature names must not be empty") if key.strip.empty?
+        params.add("features[#{key}]", value)
+      end
+      params.add("multiple_usage", multiple_usage.to_s) unless multiple_usage.nil?
+      params.add("custom_webhook", custom_webhook) if custom_webhook
+      params.add("returnUrl", return_url) if return_url
+
+      headers = HTTP::Headers{
+        "Authorization" => @api_key,
+        "Accept"        => "application/json",
+        "Content-Type"  => "application/x-www-form-urlencoded",
+        "User-Agent"    => "omise-crystal/#{VERSION}",
+      }
+      response = @transport.request(
+        "POST",
+        URI.parse("#{@api_base}/external/links"),
+        headers,
+        params.to_s
+      )
+      raise_api_error(response) unless 200 <= response.status < 300
+      session = parse_response(response.body)
+      validate_checkout_session(session, team_id, amount, normalized_currency, name, multiple_usage)
+      session
+    end
+
+    private def parse_response(body : String) : CheckoutSession
+      CheckoutSession.from_json(body)
+    rescue ex : JSON::ParseException
+      raise ResponseError.new("malformed checkout session response: #{ex.message}")
+    rescue ex : JSON::SerializableError
+      raise ResponseError.new("malformed checkout session response: #{ex.message}")
+    end
+
+    private def validate_checkout_session(session : CheckoutSession, team_id : Int64,
+                                          amount : Int64, currency : String?, name : String,
+                                          multiple_usage : Bool?) : Nil
+      validate_field("object", session.object, "link")
+      validate_field("team_id", session.team_id, team_id)
+      validate_field("amount", session.amount, amount)
+      validate_field("currency", session.currency.upcase, currency) if currency
+      validate_field("name", session.name, name)
+      validate_field("multiple_usage", session.multiple_usage, multiple_usage) unless multiple_usage.nil?
+      validate_field("state", session.state, "active")
+      validate_field("status", session.status, "active")
+      raise ResponseError.new("checkout session response ID must be positive") unless session.id > 0
+      raise ResponseError.new("checkout session response transaction ID must not be empty") if session.transaction_id.strip.empty?
+
+      uri = URI.parse(session.transaction_url)
       raise ResponseError.new("checkout session response URL must use HTTPS") unless uri.scheme.try(&.downcase) == "https"
       raise ResponseError.new("checkout session response URL must use provider host #{CHECKOUT_HOST}") unless uri.host.try(&.downcase) == CHECKOUT_HOST
       raise ResponseError.new("checkout session response URL must not include userinfo") if uri.user || uri.password
@@ -369,18 +449,39 @@ module Omise
       raise ResponseError.new("checkout session response URL is malformed: #{ex.message}")
     end
 
-    private def validate_idempotency_key(key : String) : Nil
-      if key.strip.empty?
-        raise ArgumentError.new("idempotency_key must not be empty")
-      end
-      unless key.bytesize <= 255 && key.each_byte.all? { |byte| 0x21 <= byte <= 0x7e }
-        raise ArgumentError.new("idempotency_key must contain 1-255 visible ASCII characters")
-      end
+    private def validate_https_url(value : String, label : String) : Nil
+      uri = URI.parse(value)
+      raise ArgumentError.new("#{label} must use HTTPS") unless uri.scheme.try(&.downcase) == "https"
+      raise ArgumentError.new("#{label} must include a host") if uri.host.nil? || uri.host.try(&.empty?)
+      raise ArgumentError.new("#{label} must not include userinfo") if uri.user || uri.password
+      raise ArgumentError.new("#{label} must use the default HTTPS port") if uri.port && uri.port != 443
+    rescue ex : URI::Error
+      raise ArgumentError.new("#{label} is malformed: #{ex.message}")
     end
 
-    private def validate_field(context : String, field : String, actual : T, expected : T) : Nil forall T
+    private def validate_api_base(value : String, allow_insecure : Bool) : String
+      raw = value.strip
+      raise ArgumentError.new("api_base must not be empty") if raw.empty?
+      raw = "https://#{raw}" unless raw.includes?("://")
+      uri = URI.parse(raw)
+      scheme = uri.scheme.try(&.downcase)
+      host = uri.host
+      raise ArgumentError.new("api_base must include a host") if host.nil? || host.empty?
+      normalized_host = host.downcase.lstrip('[').rstrip(']')
+      local_insecure = scheme == "http" && allow_insecure && {"localhost", "127.0.0.1", "::1"}.includes?(normalized_host)
+      unless scheme == "https" || local_insecure
+        hint = scheme == "http" ? "; insecure HTTP is allowed only for localhost with allow_insecure_api_base: true" : ""
+        raise ArgumentError.new("api_base must use HTTPS#{hint}")
+      end
+      raise ArgumentError.new("api_base must not include userinfo") if uri.user || uri.password
+      raise ArgumentError.new("api_base must not include a query") if uri.query
+      raise ArgumentError.new("api_base must not include a fragment") if uri.fragment
+      uri.to_s.rstrip('/')
+    end
+
+    private def validate_field(field : String, actual : T, expected : T) : Nil forall T
       unless actual == expected
-        raise ResponseError.new("#{context} #{field} must be #{expected}, got #{actual}")
+        raise ResponseError.new("checkout session response #{field} must be #{expected}, got #{actual}")
       end
     end
 
