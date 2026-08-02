@@ -52,6 +52,10 @@ module Omise
         return Response.new(response.status_code, output.to_s)
       end
       raise TransportError.new("Omise HTTP request completed without a response")
+    rescue ex : TransportError
+      raise ex
+    rescue ex
+      raise TransportError.new("Omise HTTP transport failed (#{ex.class})")
     ensure
       client.try &.close
     end

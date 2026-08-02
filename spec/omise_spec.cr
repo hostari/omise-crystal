@@ -61,6 +61,22 @@ describe Omise::HTTPTransport do
     server.close
   end
 
+  it "wraps network failures as transport errors" do
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.as(Socket::IPAddress).port
+    server.close
+
+    transport = Omise::HTTPTransport.new(
+      connect_timeout: 1.second,
+      read_timeout: 1.second,
+      write_timeout: 1.second
+    )
+
+    expect_raises(Omise::TransportError, /Omise HTTP transport failed/) do
+      transport.request("GET", URI.parse("http://127.0.0.1:#{port}/"), HTTP::Headers.new, nil)
+    end
+  end
+
   it "requires positive transport limits" do
     expect_raises(ArgumentError, /connect_timeout/) do
       Omise::HTTPTransport.new(connect_timeout: 0.seconds)
