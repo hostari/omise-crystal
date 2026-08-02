@@ -1,0 +1,9 @@
+name: omise
+version: 0.1.0
+
+crystal: ~> 1.19.2
+
+license: MIT
+
+authors:
+  - Xavier Luis Ablaza
