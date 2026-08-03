@@ -4,7 +4,7 @@ require "json"
 require "uri"
 
 module Omise
-  VERSION     = "0.3.0"
+  VERSION     = "0.4.0"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -118,6 +118,22 @@ module Omise
     getter scannable_code : ScannableCode?
   end
 
+  class Card
+    include JSON::Serializable
+
+    getter id : String
+    getter object : String
+    getter brand : String?
+    getter last_digits : String?
+  end
+
+  enum ChargeResult
+    Successful
+    AuthorizationRequired
+    Failed
+    Pending
+  end
+
   class Charge
     include JSON::Serializable
 
@@ -126,11 +142,75 @@ module Omise
     getter amount : Int64
     getter currency : String
     getter paid : Bool
+    getter authorized : Bool?
     getter status : String
-    getter source : Source
+    getter source : Source?
+    getter card : Card?
+    @[JSON::Field(key: "authorize_uri")]
+    @raw_authorize_uri : String?
+    getter return_uri : String?
+    getter metadata : Hash(String, String)?
+    getter failure_code : String?
+    getter failure_message : String?
+
+    def promptpay? : Bool
+      !!promptpay_source
+    end
+
+    def card? : Bool
+      !card.nil?
+    end
+
+    def promptpay_source : Source?
+      value = source
+      value if value && value.type == "promptpay"
+    end
+
+    def promptpay_source! : Source
+      promptpay_source || raise ResponseError.new("charge #{id} has no PromptPay source")
+    end
+
+    def card! : Card
+      card || raise ResponseError.new("charge #{id} has no card")
+    end
+
+    def successful? : Bool
+      paid && status == "successful"
+    end
+
+    def authorization_required? : Bool
+      !paid && status == "pending" && !@raw_authorize_uri.nil?
+    end
+
+    def failed? : Bool
+      status == "failed"
+    end
+
+    def result : ChargeResult
+      return ChargeResult::Successful if successful?
+      return ChargeResult::AuthorizationRequired if authorization_required?
+      return ChargeResult::Failed if failed?
+      ChargeResult::Pending
+    end
+
+    # Returns a provider authorization URI only after enforcing the documented
+    # Omise origin and path. Never redirect to the raw string without this check.
+    def authorization_uri : URI?
+      @raw_authorize_uri.try do |value|
+        uri = URI.parse(value)
+        valid_path = uri.path.starts_with?("/payments/") && uri.path.size > "/payments/".size
+        unless uri.scheme.try(&.downcase) == "https" && uri.host.try(&.downcase) == "api.omise.co" &&
+               !uri.user && !uri.password && (!uri.port || uri.port == 443) && valid_path
+          raise ResponseError.new("charge authorization URL must be HTTPS on exact api.omise.co with a /payments/... path")
+        end
+        uri
+      end
+    rescue ex : URI::Error
+      raise ResponseError.new("charge authorization URL is malformed: #{ex.message}")
+    end
 
     def promptpay_qr_uri : String
-      uri = source.scannable_code.try(&.image).try(&.download_uri)
+      uri = promptpay_source!.scannable_code.try(&.image).try(&.download_uri)
       if uri.nil? || uri.empty?
         raise ResponseError.new("charge #{id} has no PromptPay QR URI at source.scannable_code.image.download_uri")
       end
@@ -238,6 +318,38 @@ module Omise
       charge
     end
 
+    # Creates a card charge from a single-use token produced in the browser by
+    # Omise.js. Raw card details must never be sent to this backend client.
+    def create_card_charge(*, token : String, amount : Int64, currency : String = "THB",
+                           description : String? = nil,
+                           metadata : Hash(String, String)? = nil,
+                           return_uri : String? = nil) : Charge
+      unless token.matches?(/\Atokn_[A-Za-z0-9_]+\z/)
+        raise ArgumentError.new("token must be a valid single-use Omise card token")
+      end
+      raise ArgumentError.new("amount must be positive") unless amount > 0
+      normalized_currency = currency.strip.upcase
+      unless normalized_currency.matches?(/\A[A-Z]{3}\z/)
+        raise ArgumentError.new("currency must be a three-letter ISO currency code")
+      end
+      validate_return_uri(return_uri, "return_uri") if return_uri
+
+      params = URI::Params.new
+      params.add("amount", amount.to_s)
+      params.add("currency", normalized_currency)
+      params.add("card", token)
+      params.add("description", description) if description
+      metadata.try &.each do |key, value|
+        raise ArgumentError.new("metadata keys must not be empty") if key.strip.empty?
+        params.add("metadata[#{key}]", value)
+      end
+      params.add("return_uri", return_uri) if return_uri
+
+      charge = post_form("/charges", params, @secret_key, Charge, "charge response")
+      validate_created_card_charge(charge, amount, normalized_currency, return_uri)
+      charge
+    end
+
     def retrieve_charge(id : String) : Charge
       encoded_id = URI.encode_path_segment(id)
       response = perform("GET", "/charges/#{encoded_id}", @secret_key, nil, false)
@@ -245,6 +357,7 @@ module Omise
       unless charge.object == "charge"
         raise ResponseError.new("charge response object must be charge, got #{charge.object}")
       end
+      charge.authorization_uri
       charge
     end
 
@@ -317,9 +430,55 @@ module Omise
       validate_field("charge response", "object", charge.object, "charge")
       validate_field("charge response", "amount", charge.amount, amount)
       validate_field("charge response", "currency", charge.currency, "THB")
-      validate_field("charge response", "source ID", charge.source.id, source_id)
-      validate_field("charge response", "source type", charge.source.type, "promptpay")
+      source = charge.source || raise ResponseError.new("charge response source must not be null")
+      validate_field("charge response", "source ID", source.id, source_id)
+      validate_field("charge response", "source type", source.type, "promptpay")
       charge.promptpay_qr_uri
+    end
+
+    private def validate_created_card_charge(charge : Charge, amount : Int64,
+                                             currency : String, return_uri : String?) : Nil
+      validate_field("card charge response", "object", charge.object, "charge")
+      validate_field("card charge response", "amount", charge.amount, amount)
+      validate_field("card charge response", "currency", charge.currency.upcase, currency)
+      raise ResponseError.new("card charge response source must be null") if charge.source
+      card = charge.card!
+      validate_field("card charge response", "card object", card.object, "card")
+      raise ResponseError.new("card charge response card ID must not be empty") if card.id.strip.empty?
+      if return_uri && charge.return_uri
+        validate_field("card charge response", "return_uri", charge.return_uri, return_uri)
+      end
+
+      # Validate every provider-supplied redirect, even when this lifecycle does
+      # not require the application to follow it.
+      charge.authorization_uri
+
+      case charge.result
+      when ChargeResult::Successful
+        # successful? already requires both paid=true and status=successful
+      when ChargeResult::AuthorizationRequired
+        charge.authorization_uri.not_nil!
+      when ChargeResult::Failed
+        raise ResponseError.new("failed card charge must not be paid") if charge.paid
+      else
+        raise ResponseError.new("card charge response has unsupported lifecycle (paid=#{charge.paid}, status=#{charge.status})")
+      end
+    end
+
+    private def validate_return_uri(value : String, label : String) : Nil
+      uri = URI.parse(value)
+      scheme = uri.scheme.try(&.downcase)
+      host = uri.host.try(&.downcase)
+      raise ArgumentError.new("#{label} must include a host") if host.nil? || host.try(&.empty?)
+      raise ArgumentError.new("#{label} must not include userinfo") if uri.user || uri.password
+
+      secure = scheme == "https" && (uri.port.nil? || uri.port == 443)
+      loopback = scheme == "http" && {"localhost", "127.0.0.1", "::1"}.includes?(host)
+      unless secure || loopback
+        raise ArgumentError.new("#{label} must use HTTPS (HTTP is allowed only for loopback development hosts)")
+      end
+    rescue ex : URI::Error
+      raise ArgumentError.new("#{label} is malformed: #{ex.message}")
     end
 
     private def validate_field(context : String, field : String, actual : T, expected : T) : Nil forall T
@@ -508,7 +667,8 @@ module Omise
       end
 
       webhook = event.charge
-      unless webhook.source.type == "promptpay"
+      webhook_source = webhook.promptpay_source
+      unless webhook_source
         raise VerificationError.new("webhook charge is not PromptPay")
       end
 
@@ -517,11 +677,11 @@ module Omise
       compare("charge ID", webhook.id, remote.id)
       compare("amount", webhook.amount, remote.amount)
       compare("currency", webhook.currency, remote.currency)
-      compare("source ID", webhook.source.id, remote.source.id)
-
-      unless remote.source.type == "promptpay"
+      remote_source = remote.promptpay_source
+      unless remote_source
         raise VerificationError.new("retrieved charge is not PromptPay")
       end
+      compare("source ID", webhook_source.id, remote_source.id)
       unless remote.paid && remote.status == "successful"
         raise VerificationError.new("retrieved charge is not successfully paid (paid=#{remote.paid}, status=#{remote.status})")
       end
@@ -531,6 +691,48 @@ module Omise
     private def compare(label : String, webhook : T, remote : T) : Nil forall T
       unless webhook == remote
         raise VerificationError.new("#{label} mismatch between webhook and retrieved charge")
+      end
+    end
+  end
+
+  # Card-specific verifier for charge.complete events. Omise webhooks are not
+  # signed, so fulfillment must use this independently retrieved charge.
+  class CardVerifier
+    def initialize(@client : Client)
+    end
+
+    def verify(event : Event) : Charge
+      unless event.key == "charge.complete"
+        raise VerificationError.new("expected charge.complete event, got #{event.key}")
+      end
+      webhook = event.charge
+      webhook_card = webhook.card
+      raise VerificationError.new("webhook charge is not a card charge") unless webhook_card
+      validate_card_shape("webhook", webhook, webhook_card)
+
+      remote = @client.retrieve_charge(webhook.id)
+      compare("charge ID", webhook.id, remote.id)
+      compare("amount", webhook.amount, remote.amount)
+      compare("currency", webhook.currency, remote.currency)
+      remote_card = remote.card
+      raise VerificationError.new("retrieved charge is not a card charge") unless remote_card
+      validate_card_shape("retrieved", remote, remote_card)
+      compare("card ID", webhook_card.id, remote_card.id)
+      unless remote.successful? || remote.failed?
+        raise VerificationError.new("retrieved charge is not terminal (paid=#{remote.paid}, status=#{remote.status})")
+      end
+      remote
+    end
+
+    private def compare(label : String, webhook : T, remote : T) : Nil forall T
+      unless webhook == remote
+        raise VerificationError.new("#{label} mismatch between webhook and retrieved charge")
+      end
+    end
+
+    private def validate_card_shape(context : String, charge : Charge, card : Card) : Nil
+      unless card.object == "card" && !card.id.strip.empty? && charge.source.nil?
+        raise VerificationError.new("#{context} charge has an invalid card shape")
       end
     end
   end

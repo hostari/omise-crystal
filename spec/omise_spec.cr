@@ -26,7 +26,19 @@ private def source_json(id = "src_test", amount = 100_00_i64, currency = "THB") 
 end
 
 private def charge_json(id = "chrg_test", source_id = "src_test", amount = 100_00_i64, paid = true, status = "successful", type = "promptpay", currency = "THB") : String
-  %({"id":"#{id}","object":"charge","amount":#{amount},"currency":"#{currency}","paid":#{paid},"status":"#{status}","source":#{source_json(source_id, amount, currency).sub(%("type":"promptpay"), %("type":"#{type}"))}})
+  %({"id":"#{id}","object":"charge","amount":#{amount},"currency":"#{currency}","paid":#{paid},"authorized":#{paid},"status":"#{status}","source":#{source_json(source_id, amount, currency).sub(%("type":"promptpay"), %("type":"#{type}"))},"card":null,"authorize_uri":null,"return_uri":null,"failure_code":null,"failure_message":null})
+end
+
+private def card_json(id = "card_test") : String
+  %({"object":"card","id":"#{id}","brand":"Visa","last_digits":"4242"})
+end
+
+private def card_charge_json(id = "chrg_card", card_id = "card_test", amount = 100_00_i64,
+                             currency = "THB", paid = true, status = "successful",
+                             authorize_uri : String? = nil, return_uri : String? = nil,
+                             failure_code : String? = nil, failure_message : String? = nil,
+                             metadata : Hash(String, String)? = nil) : String
+  %({"id":"#{id}","object":"charge","amount":#{amount},"currency":"#{currency}","paid":#{paid},"authorized":#{paid},"status":"#{status}","source":null,"card":#{card_json(card_id)},"authorize_uri":#{authorize_uri.to_json},"return_uri":#{return_uri.to_json},"metadata":#{metadata.to_json},"failure_code":#{failure_code.to_json},"failure_message":#{failure_message.to_json}})
 end
 
 private def event_json(charge = charge_json, key = "charge.complete") : String
@@ -255,6 +267,123 @@ describe Omise::Client do
     params["metadata[order_id]"].should eq("42")
   end
 
+  it "creates a card charge with exact secret-key request fields" do
+    transport = FakeTransport.new
+    transport.enqueue(200, card_charge_json(currency: "USD", metadata: {"order_id" => "42"}))
+    charge = Omise::Client.new("pkey_test", "skey_test", transport: transport).create_card_charge(
+      token: "tokn_test123", amount: 100_00_i64, currency: " usd ",
+      description: "Order #42", metadata: {"order_id" => "42"},
+      return_uri: "https://merchant.example/3ds-return"
+    )
+
+    charge.card?.should be_true
+    charge.promptpay?.should be_false
+    charge.card!.id.should eq("card_test")
+    charge.metadata.should eq({"order_id" => "42"})
+    charge.successful?.should be_true
+    charge.result.should eq(Omise::ChargeResult::Successful)
+    transport.requests.size.should eq(1)
+    request = transport.requests.first
+    request.method.should eq("POST")
+    request.uri.to_s.should eq("https://api.omise.co/charges")
+    request.headers["Authorization"].should eq(basic("skey_test"))
+    request.headers["Omise-Version"].should eq("2019-05-29")
+    params = URI::Params.parse(request.body.not_nil!)
+    params["card"].should eq("tokn_test123")
+    params["amount"].should eq("10000")
+    params["currency"].should eq("USD")
+    params["description"].should eq("Order #42")
+    params["metadata[order_id]"].should eq("42")
+    params["return_uri"].should eq("https://merchant.example/3ds-return")
+    params.has_key?("source").should be_false
+  end
+
+  it "represents immediate success, 3DS authorization, and card failure" do
+    transport = FakeTransport.new
+    transport.enqueue(200, card_charge_json(paid: false, status: "pending", authorize_uri: "https://api.omise.co/payments/paym_test/authorize", return_uri: "https://merchant.example/return"))
+    charge = Omise::Client.new("pk", "sk", transport: transport).create_card_charge(token: "tokn_test", amount: 100_00_i64, return_uri: "https://merchant.example/return")
+    charge.authorization_required?.should be_true
+    charge.result.should eq(Omise::ChargeResult::AuthorizationRequired)
+    charge.authorization_uri.not_nil!.host.should eq("api.omise.co")
+
+    transport.enqueue(200, card_charge_json(paid: false, status: "failed", failure_code: "failed_fraud_check", failure_message: "Payment rejected"))
+    failed = Omise::Client.new("pk", "sk", transport: transport).create_card_charge(token: "tokn_test", amount: 100_00_i64)
+    failed.failed?.should be_true
+    failed.result.should eq(Omise::ChargeResult::Failed)
+    failed.failure_code.should eq("failed_fraud_check")
+    failed.failure_message.should eq("Payment rejected")
+  end
+
+  it "rejects unsafe or malformed card authorization URLs" do
+    ["http://api.omise.co/payments/paym_test/authorize", "https://api.omise.co.evil.test/payments/paym_test/authorize",
+     "https://user@api.omise.co/payments/paym_test/authorize", "https://api.omise.co:444/payments/paym_test/authorize",
+     "https://api.omise.co/", "https://api.omise.co/charges/chrg_test", "not a uri"].each do |url|
+      transport = FakeTransport.new
+      transport.enqueue(200, card_charge_json(amount: 100_i64, paid: false, status: "pending", authorize_uri: url))
+      expect_raises(Omise::ResponseError, /authorization URL/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_card_charge(token: "tokn_test", amount: 100_i64)
+      end
+    end
+  end
+
+  it "rejects unsafe authorization URLs on successful and failed card charges" do
+    {true, false}.each do |paid|
+      status = paid ? "successful" : "failed"
+      transport = FakeTransport.new
+      transport.enqueue(200, card_charge_json(paid: paid, status: status, authorize_uri: "https://api.omise.co.evil.test/payments/paym_test/authorize"))
+      expect_raises(Omise::ResponseError, /authorization URL/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_card_charge(token: "tokn_test", amount: 100_00_i64)
+      end
+    end
+  end
+
+  it "allows HTTP return URLs only for loopback development hosts" do
+    {"http://localhost:5000/return", "http://127.0.0.1:5000/return", "http://[::1]:5000/return"}.each do |return_uri|
+      transport = FakeTransport.new
+      transport.enqueue(200, card_charge_json(return_uri: return_uri))
+
+      charge = Omise::Client.new("pk", "sk", transport: transport).create_card_charge(
+        token: "tokn_test", amount: 100_00_i64, return_uri: return_uri
+      )
+
+      charge.return_uri.should eq(return_uri)
+    end
+  end
+
+  it "rejects invalid card charge inputs before transport" do
+    transport = FakeTransport.new
+    client = Omise::Client.new("pk", "sk", transport: transport)
+    ["", " ", "card_test", "tokn_bad value"].each do |token|
+      expect_raises(ArgumentError, /token/) { client.create_card_charge(token: token, amount: 1_i64) }
+    end
+    expect_raises(ArgumentError, /amount/) { client.create_card_charge(token: "tokn_test", amount: 0_i64) }
+    ["US", "US1", "THAI"].each do |currency|
+      expect_raises(ArgumentError, /currency/) { client.create_card_charge(token: "tokn_test", amount: 1_i64, currency: currency) }
+    end
+    ["http://merchant.example/return", "https://user@merchant.example/return", "https://merchant.example:444/return", "relative"].each do |uri|
+      expect_raises(ArgumentError, /return_uri/) { client.create_card_charge(token: "tokn_test", amount: 1_i64, return_uri: uri) }
+    end
+    transport.requests.should be_empty
+  end
+
+  it "rejects semantic mismatches in created card charges" do
+    {
+      "object"      => card_charge_json.sub(%("object":"charge"), %("object":"refund")),
+      "amount"      => card_charge_json(amount: 99_i64),
+      "currency"    => card_charge_json(currency: "USD"),
+      "source"      => card_charge_json.sub(%("source":null), %("source":#{source_json})),
+      "card"        => card_charge_json.sub(%("card":#{card_json}), %("card":null)),
+      "card object" => card_charge_json.sub(%("object":"card"), %("object":"source")),
+      "lifecycle"   => card_charge_json(paid: false, status: "pending"),
+    }.each do |field, json|
+      transport = FakeTransport.new
+      transport.enqueue(200, json)
+      expect_raises(Omise::ResponseError, /#{field}/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_card_charge(token: "tokn_test", amount: 100_00_i64)
+      end
+    end
+  end
+
   it "retrieves a charge with secret-key authentication and a genuinely escaped id" do
     transport = FakeTransport.new
     transport.enqueue(200, charge_json("chrg /?#%+"))
@@ -381,6 +510,19 @@ describe Omise::Client do
 end
 
 describe Omise::Charge do
+  it "parses nullable source and card and provides safe typed helpers" do
+    card_charge = Omise::Charge.from_json(card_charge_json)
+    card_charge.source.should be_nil
+    card_charge.card!.id.should eq("card_test")
+    card_charge.promptpay_source.should be_nil
+    expect_raises(Omise::ResponseError, /PromptPay source/) { card_charge.promptpay_source! }
+
+    promptpay = Omise::Charge.from_json(charge_json)
+    promptpay.card.should be_nil
+    promptpay.promptpay_source!.id.should eq("src_test")
+    expect_raises(Omise::ResponseError, /card/) { promptpay.card! }
+  end
+
   it "raises clearly when a QR URI is absent" do
     charge = Omise::Charge.from_json(charge_json.sub(%("scannable_code":), %("ignored_scannable_code":)))
     expect_raises(Omise::ResponseError, /PromptPay QR URI/) { charge.promptpay_qr_uri }
@@ -498,5 +640,62 @@ describe Omise::Verifier do
       Omise::Verifier.new(client).verify(Omise::Event.parse(event_json))
     end
     transport.requests.size.should eq(1)
+  end
+end
+
+describe Omise::CardVerifier do
+  it "retrieves and verifies matching terminal card charge data" do
+    [
+      card_charge_json,
+      card_charge_json(paid: false, status: "failed", failure_code: "payment_rejected", failure_message: "Card declined"),
+    ].each do |charge_json|
+      transport = FakeTransport.new
+      transport.enqueue(200, charge_json)
+      verified = Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(
+        Omise::Event.parse(event_json(charge_json))
+      )
+      verified.card!.id.should eq("card_test")
+    end
+  end
+
+  it "rejects malformed webhook and authoritative card shapes" do
+    [
+      card_charge_json.sub(%("object":"card"), %("object":"source")),
+      card_charge_json(card_id: ""),
+      card_charge_json.sub(%("source":null), %("source":#{source_json})),
+    ].each do |json|
+      transport = FakeTransport.new
+      expect_raises(Omise::VerificationError, /invalid card shape/) do
+        Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(Omise::Event.parse(event_json(json)))
+      end
+      transport.requests.should be_empty
+    end
+
+    transport = FakeTransport.new
+    transport.enqueue(200, card_charge_json.sub(%("object":"card"), %("object":"source")))
+    expect_raises(Omise::VerificationError, /invalid card shape/) do
+      Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(Omise::Event.parse(event_json(card_charge_json)))
+    end
+  end
+
+  it "rejects mismatches, nonterminal charges, and non-card events" do
+    {
+      "amount mismatch"   => card_charge_json(amount: 200_i64),
+      "currency mismatch" => card_charge_json(currency: "USD"),
+      "card ID mismatch"  => card_charge_json(card_id: "card_other"),
+      "not terminal"      => card_charge_json(paid: false, status: "pending", authorize_uri: "https://api.omise.co/payments/paym_test/authorize"),
+    }.each do |message, remote|
+      transport = FakeTransport.new
+      transport.enqueue(200, remote)
+      expect_raises(Omise::VerificationError, /#{message}/) do
+        Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(Omise::Event.parse(event_json(card_charge_json)))
+      end
+    end
+
+    transport = FakeTransport.new
+    expect_raises(Omise::VerificationError, /not a card/) do
+      Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(Omise::Event.parse(event_json))
+    end
+    transport.requests.should be_empty
   end
 end
