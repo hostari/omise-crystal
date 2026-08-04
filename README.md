@@ -1,6 +1,6 @@
 # Omise for Crystal
 
-A minimal, dependency-free Crystal client for Omise Payment Links+ hosted checkout and core-API card and PromptPay charges. The core API is pinned to `2019-05-29`; Payment Links+ uses its separately documented API. Supports Crystal `~> 1.19.2`.
+A minimal, dependency-free Crystal client for Omise Payment Links+ hosted checkout and core-API card, PromptPay, and TrueMoney Wallet JumpApp charges. The core API is pinned to `2019-05-29`; Payment Links+ uses its separately documented API. Supports Crystal `~> 1.19.2`.
 
 ## Installation
 
@@ -110,6 +110,23 @@ puts charge.promptpay_qr_uri
 
 The client first creates a source with the public key, then creates its charge with the secret key. `promptpay_qr_uri` reads `charge.source.scannable_code.image.download_uri` and raises `Omise::ResponseError` if Omise does not return that path.
 
+## Create a TrueMoney JumpApp charge
+
+TrueMoney Wallet App Redirection is available for Thailand in THB. Its documented limits are THB 20 through THB 50,000 (2,000 through 5,000,000 minor units). The client creates the source and charge in one secret-key request and validates the provider redirect before exposing it:
+
+```crystal
+charge = client.create_truemoney_jumpapp_charge(
+  amount: 10_000_i64,
+  return_uri: "https://merchant.example/payments/truemoney-return",
+  description: "Order #42",
+  metadata: {"order_id" => "42"}
+)
+
+response.redirect charge.authorization_uri.not_nil!.to_s
+```
+
+Only exact HTTPS `api.omise.co` and `pay.omise.co` authorization hosts are accepted. The authorization session is short-lived, and returning from the wallet app is not proof of payment. Reconcile a signed webhook—or explicitly retrieve the charge on return—against the stored order. `Omise::TrueMoneyJumpAppVerifier` retrieves the authoritative charge and accepts successful, failed, or expired terminal outcomes.
+
 Use a different HTTPS API origin for testing if needed. A base path is preserved and API paths are joined beneath it:
 
 ```crystal
@@ -159,6 +176,8 @@ event = Omise::Event.parse(raw_body)
 verified_charge = Omise::Verifier.new(client).verify(event) # PromptPay
 # Or, for a card order:
 verified_card_charge = Omise::CardVerifier.new(client).verify(event)
+# Or, for TrueMoney Wallet:
+verified_truemoney_charge = Omise::TrueMoneyJumpAppVerifier.new(client).verify(event)
 
 # Only now transition your expected order, idempotently.
 ```
@@ -177,6 +196,7 @@ Your application must additionally:
 
 - for PromptPay, reconcile the verified charge ID, source ID, exact amount, and `THB` currency against the stored order;
 - for cards, reconcile the verified charge ID, expected amount and currency, and the stored order/customer association—matching a provider card ID does not establish order ownership;
+- for TrueMoney, reconcile the charge ID, source ID, exact amount, and `THB` currency against the stored order;
 - reject an otherwise valid charge that belongs to another customer or order;
 - store processed event and/or charge IDs under a unique constraint;
 - make fulfillment transactional and idempotent because webhook deliveries can be duplicated or reordered;

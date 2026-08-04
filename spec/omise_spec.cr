@@ -49,6 +49,16 @@ private def card_charge_json(id = "chrg_card", card_id = "card_test", amount = 1
   %({"id":"#{id}","object":"charge","amount":#{amount},"currency":"#{currency}","paid":#{paid},"authorized":#{paid},"status":"#{status}","source":null,"card":#{card_json(card_id)},"authorize_uri":#{authorize_uri.to_json},"return_uri":#{return_uri.to_json},"metadata":#{metadata.to_json},"failure_code":#{failure_code.to_json},"failure_message":#{failure_message.to_json}})
 end
 
+private def truemoney_charge_json(id = "chrg_tm", source_id = "src_tm", amount = 100_00_i64,
+                                  paid = false, status = "pending",
+                                  authorize_uri : String? = "https://pay.omise.co/payments/paym_test/authorize",
+                                  return_uri : String? = "https://merchant.example/truemoney-return") : String
+  charge_json(id, source_id, amount, paid, status, "truemoney_jumpapp").sub(
+    %("authorize_uri":null,"return_uri":null),
+    %("authorize_uri":#{authorize_uri.to_json},"return_uri":#{return_uri.to_json})
+  )
+end
+
 private def event_json(charge = charge_json, key = "charge.complete") : String
   %({"id":"evnt_test","object":"event","key":"#{key}","data":#{charge}})
 end
@@ -273,6 +283,69 @@ describe Omise::Client do
     params["source"].should eq("src_test")
     params["description"].should eq("Order #42")
     params["metadata[order_id]"].should eq("42")
+  end
+
+  it "creates a TrueMoney JumpApp charge in one secret-key request" do
+    transport = FakeTransport.new
+    transport.enqueue(200, truemoney_charge_json)
+    client = Omise::Client.new("pkey_test", "skey_test", transport: transport)
+
+    charge = client.create_truemoney_jumpapp_charge(
+      amount: 100_00_i64,
+      return_uri: "https://merchant.example/truemoney-return",
+      description: "Order #42",
+      metadata: {"order_id" => "42"}
+    )
+
+    charge.truemoney_jumpapp?.should be_true
+    charge.authorization_uri.not_nil!.host.should eq("pay.omise.co")
+    transport.requests.size.should eq(1)
+    request = transport.requests.first
+    request.method.should eq("POST")
+    request.uri.to_s.should eq("https://api.omise.co/charges")
+    request.headers["Authorization"].should eq(basic("skey_test"))
+    params = URI::Params.parse(request.body.not_nil!)
+    params["amount"].should eq("10000")
+    params["currency"].should eq("THB")
+    params["source[type]"].should eq("truemoney_jumpapp")
+    params["return_uri"].should eq("https://merchant.example/truemoney-return")
+    params["description"].should eq("Order #42")
+    params["metadata[order_id]"].should eq("42")
+  end
+
+  it "validates TrueMoney limits and redirect inputs before transport" do
+    transport = FakeTransport.new
+    client = Omise::Client.new("pk", "sk", transport: transport)
+    {1_999_i64, 5_000_001_i64}.each do |amount|
+      expect_raises(ArgumentError, /between 2000 and 5000000/) do
+        client.create_truemoney_jumpapp_charge(amount: amount, return_uri: "https://merchant.example/return")
+      end
+    end
+    expect_raises(ArgumentError, /return_uri/) do
+      client.create_truemoney_jumpapp_charge(amount: 2_000_i64, return_uri: "https://user@merchant.example/return")
+    end
+    transport.requests.should be_empty
+  end
+
+  it "rejects inconsistent TrueMoney response data and unsafe authorization URLs" do
+    {
+      "amount"        => truemoney_charge_json(amount: 99_i64),
+      "currency"      => truemoney_charge_json.sub(%("currency":"THB"), %("currency":"USD")),
+      "source"        => truemoney_charge_json.sub("truemoney_jumpapp", "promptpay"),
+      "card"          => truemoney_charge_json.sub(%("card":null), %("card":#{card_json})),
+      "return_uri"    => truemoney_charge_json(return_uri: "https://merchant.example/other"),
+      "authorization" => truemoney_charge_json(authorize_uri: "https://pay.omise.co.evil.test/payments/paym_test/authorize"),
+      "lifecycle"     => truemoney_charge_json(authorize_uri: nil),
+    }.each do |field, response|
+      transport = FakeTransport.new
+      transport.enqueue(200, response)
+      expect_raises(Omise::ResponseError, /#{field}|TrueMoney JumpApp source|authorization URL/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_truemoney_jumpapp_charge(
+          amount: 100_00_i64,
+          return_uri: "https://merchant.example/truemoney-return"
+        )
+      end
+    end
   end
 
   it "creates a card charge with exact secret-key request fields" do
@@ -773,6 +846,50 @@ describe Omise::CardVerifier do
     transport = FakeTransport.new
     expect_raises(Omise::VerificationError, /not a card/) do
       Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(Omise::Event.parse(event_json))
+    end
+    transport.requests.should be_empty
+  end
+end
+
+describe Omise::TrueMoneyJumpAppVerifier do
+  it "retrieves matching successful, failed, and expired terminal charges" do
+    {
+      "successful" => truemoney_charge_json(paid: true, status: "successful", authorize_uri: nil),
+      "failed"     => truemoney_charge_json(status: "failed", authorize_uri: nil),
+      "expired"    => truemoney_charge_json(status: "expired", authorize_uri: nil),
+    }.each do |status, remote_json|
+      transport = FakeTransport.new
+      transport.enqueue(200, remote_json)
+      event_key = status == "expired" ? "charge.expire" : "charge.complete"
+      verified = Omise::TrueMoneyJumpAppVerifier.new(
+        Omise::Client.new("pk", "sk", transport: transport)
+      ).verify(Omise::Event.parse(event_json(remote_json, event_key)))
+      verified.status.should eq(status)
+    end
+  end
+
+  it "rejects nonterminal, mismatched, and non-TrueMoney events" do
+    transport = FakeTransport.new
+    transport.enqueue(200, truemoney_charge_json)
+    expect_raises(Omise::VerificationError, /not terminal/) do
+      Omise::TrueMoneyJumpAppVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(
+        Omise::Event.parse(event_json(truemoney_charge_json))
+      )
+    end
+
+    transport = FakeTransport.new
+    transport.enqueue(200, truemoney_charge_json(amount: 200_00_i64, paid: true, status: "successful", authorize_uri: nil))
+    expect_raises(Omise::VerificationError, /amount mismatch/) do
+      Omise::TrueMoneyJumpAppVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(
+        Omise::Event.parse(event_json(truemoney_charge_json(paid: true, status: "successful", authorize_uri: nil)))
+      )
+    end
+
+    transport = FakeTransport.new
+    expect_raises(Omise::VerificationError, /not TrueMoney JumpApp/) do
+      Omise::TrueMoneyJumpAppVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(
+        Omise::Event.parse(event_json)
+      )
     end
     transport.requests.should be_empty
   end
