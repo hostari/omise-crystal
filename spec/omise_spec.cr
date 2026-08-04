@@ -551,7 +551,12 @@ describe Omise::Client do
   end
 
   it "allows HTTP return URLs only for loopback development hosts" do
-    {"http://localhost:5000/return", "http://127.0.0.1:5000/return", "http://[::1]:5000/return"}.each do |return_uri|
+    {
+      "http://localhost:5000/return",
+      "http://classic-app.hostari.localhost:5000/return",
+      "http://127.0.0.1:5000/return",
+      "http://[::1]:5000/return",
+    }.each do |return_uri|
       transport = FakeTransport.new
       transport.enqueue(200, card_charge_json(return_uri: return_uri))
 
