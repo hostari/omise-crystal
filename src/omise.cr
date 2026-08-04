@@ -6,7 +6,7 @@ require "openssl/hmac"
 require "uri"
 
 module Omise
-  VERSION     = "0.7.0"
+  VERSION     = "0.7.1"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -1051,15 +1051,16 @@ module Omise
     end
   end
 
-  # Card-specific verifier for charge.complete events. Fulfillment must use the
-  # independently retrieved charge even when webhook signatures are enabled.
+  # Card-specific verifier for terminal charge events. Omise can emit only
+  # charge.create for a successful non-3DS card, so both create and complete
+  # are retrieved before the authoritative terminal state is accepted.
   class CardVerifier
     def initialize(@client : Client)
     end
 
     def verify(event : Event) : Charge
-      unless event.key == "charge.complete"
-        raise VerificationError.new("expected charge.complete event, got #{event.key}")
+      unless {"charge.create", "charge.complete"}.includes?(event.key)
+        raise VerificationError.new("expected charge.create or charge.complete event, got #{event.key}")
       end
       webhook = event.charge
       webhook_card = webhook.card
