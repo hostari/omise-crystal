@@ -5,6 +5,14 @@ private def basic(key : String) : String
   "Basic #{Base64.strict_encode("#{key}:")}"
 end
 
+private def webhook_signature(body : String, timestamp : Int64, secret : String) : String
+  OpenSSL::HMAC.hexdigest(
+    OpenSSL::Algorithm::SHA256,
+    secret,
+    "#{timestamp}.#{body}"
+  )
+end
+
 class FakeTransport < Omise::Transport
   record Request, method : String, uri : URI, headers : HTTP::Headers, body : String?
 
@@ -526,6 +534,76 @@ describe Omise::Charge do
   it "raises clearly when a QR URI is absent" do
     charge = Omise::Charge.from_json(charge_json.sub(%("scannable_code":), %("ignored_scannable_code":)))
     expect_raises(Omise::ResponseError, /PromptPay QR URI/) { charge.promptpay_qr_uri }
+  end
+
+  it "classifies expired and reversed charges as terminal" do
+    expired = Omise::Charge.from_json(card_charge_json(paid: false, status: "expired"))
+    expired.expired?.should be_true
+    expired.terminal?.should be_true
+    expired.result.should eq(Omise::ChargeResult::Expired)
+
+    reversed_json = card_charge_json.sub(%("paid":true), %("paid":false,"reversed":true))
+    reversed = Omise::Charge.from_json(reversed_json)
+    reversed.reversed?.should be_true
+    reversed.terminal?.should be_true
+    reversed.result.should eq(Omise::ChargeResult::Reversed)
+  end
+
+  it "accepts authorization URLs only on exact documented Omise payment hosts" do
+    %w(api.omise.co pay.omise.co).each do |host|
+      charge = Omise::Charge.from_json(card_charge_json(
+        paid: false,
+        status: "pending",
+        authorize_uri: "https://#{host}/payments/paym_test/authorize"
+      ))
+      charge.authorization_uri.not_nil!.host.should eq(host)
+    end
+
+    %w(api.omise.co.evil.test pay.omise.co.evil.test).each do |host|
+      charge = Omise::Charge.from_json(card_charge_json(
+        paid: false,
+        status: "pending",
+        authorize_uri: "https://#{host}/payments/paym_test/authorize"
+      ))
+      expect_raises(Omise::ResponseError, /exact Omise payment host/) { charge.authorization_uri }
+    end
+  end
+end
+
+describe Omise::WebhookSignature do
+  it "verifies the raw body and accepts any signature during secret rotation" do
+    body = %({"key":"charge.complete"})
+    timestamp = 1_800_000_000_i64
+    secret = "webhook-secret"
+    signature = webhook_signature(body, timestamp, secret)
+
+    Omise::WebhookSignature.verify!(
+      body,
+      "#{"00" * 32}, #{signature}",
+      timestamp.to_s,
+      Base64.strict_encode(secret),
+      now: Time.unix(timestamp)
+    )
+  end
+
+  it "rejects a changed body, malformed inputs, and replayed timestamps" do
+    body = %({"key":"charge.complete"})
+    timestamp = 1_800_000_000_i64
+    secret = Base64.strict_encode("webhook-secret")
+    signature = webhook_signature(body, timestamp, "webhook-secret")
+
+    expect_raises(Omise::SignatureVerificationError, /does not match/) do
+      Omise::WebhookSignature.verify!(body + " ", signature, timestamp.to_s, secret, now: Time.unix(timestamp))
+    end
+    expect_raises(Omise::SignatureVerificationError, /timestamp is malformed/) do
+      Omise::WebhookSignature.verify!(body, signature, "tomorrow", secret, now: Time.unix(timestamp))
+    end
+    expect_raises(Omise::SignatureVerificationError, /outside the allowed tolerance/) do
+      Omise::WebhookSignature.verify!(body, signature, timestamp.to_s, secret, now: Time.unix(timestamp + 301))
+    end
+    expect_raises(Omise::SignatureVerificationError, /secret is invalid/) do
+      Omise::WebhookSignature.verify!(body, signature, timestamp.to_s, "not base64!", now: Time.unix(timestamp))
+    end
   end
 end
 
