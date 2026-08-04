@@ -6,7 +6,7 @@ require "openssl/hmac"
 require "uri"
 
 module Omise
-  VERSION     = "0.5.0"
+  VERSION     = "0.6.0"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -213,6 +213,10 @@ module Omise
       !!promptpay_source
     end
 
+    def truemoney_jumpapp? : Bool
+      source_type?("truemoney_jumpapp")
+    end
+
     def source_type?(type : String) : Bool
       source.try(&.type) == type
     end
@@ -236,6 +240,14 @@ module Omise
 
     def promptpay_source! : Source
       promptpay_source || raise ResponseError.new("charge #{id} has no PromptPay source")
+    end
+
+    def truemoney_jumpapp_source : Source?
+      source_of_type("truemoney_jumpapp")
+    end
+
+    def truemoney_jumpapp_source! : Source
+      source_of_type!("truemoney_jumpapp")
     end
 
     def card! : Card
@@ -401,6 +413,32 @@ module Omise
       charge
     end
 
+    # Creates a Thailand TrueMoney Wallet charge using Omise's JumpApp flow.
+    # The customer must be redirected to the validated authorization URI.
+    def create_truemoney_jumpapp_charge(*, amount : Int64, return_uri : String,
+                                        description : String? = nil,
+                                        metadata : Hash(String, String)? = nil) : Charge
+      unless 2_000_i64 <= amount <= 5_000_000_i64
+        raise ArgumentError.new("amount must be between 2000 and 5000000 THB minor units for TrueMoney JumpApp")
+      end
+      validate_return_uri(return_uri, "return_uri")
+
+      params = URI::Params.new
+      params.add("amount", amount.to_s)
+      params.add("currency", "THB")
+      params.add("source[type]", "truemoney_jumpapp")
+      params.add("return_uri", return_uri)
+      params.add("description", description) if description
+      metadata.try &.each do |key, value|
+        raise ArgumentError.new("metadata keys must not be empty") if key.strip.empty?
+        params.add("metadata[#{key}]", value)
+      end
+
+      charge = post_form("/charges", params, @secret_key, Charge, "TrueMoney JumpApp charge response")
+      validate_created_truemoney_jumpapp_charge(charge, amount, return_uri)
+      charge
+    end
+
     # Creates a card charge from a single-use token produced in the browser by
     # Omise.js. Raw card details must never be sent to this backend client.
     def create_card_charge(*, token : String, amount : Int64, currency : String = "THB",
@@ -545,6 +583,30 @@ module Omise
         raise ResponseError.new("failed card charge must not be paid") if charge.paid
       else
         raise ResponseError.new("card charge response has unsupported lifecycle (paid=#{charge.paid}, status=#{charge.status})")
+      end
+    end
+
+    private def validate_created_truemoney_jumpapp_charge(charge : Charge, amount : Int64,
+                                                          return_uri : String) : Nil
+      validate_field("TrueMoney JumpApp charge response", "object", charge.object, "charge")
+      validate_field("TrueMoney JumpApp charge response", "amount", charge.amount, amount)
+      validate_field("TrueMoney JumpApp charge response", "currency", charge.currency.upcase, "THB")
+      source = charge.truemoney_jumpapp_source!
+      validate_field("TrueMoney JumpApp charge response", "source object", source.object, "source")
+      validate_field("TrueMoney JumpApp charge response", "source amount", source.amount, amount)
+      validate_field("TrueMoney JumpApp charge response", "source currency", source.currency.upcase, "THB")
+      raise ResponseError.new("TrueMoney JumpApp charge response card must be null") if charge.card
+      if charge.return_uri
+        validate_field("TrueMoney JumpApp charge response", "return_uri", charge.return_uri, return_uri)
+      end
+
+      case charge.result
+      when ChargeResult::AuthorizationRequired
+        charge.authorization_uri.not_nil!
+      when ChargeResult::Successful, ChargeResult::Failed, ChargeResult::Expired
+        charge.authorization_uri
+      else
+        raise ResponseError.new("TrueMoney JumpApp charge response has unsupported lifecycle (paid=#{charge.paid}, status=#{charge.status})")
       end
     end
 
@@ -778,8 +840,8 @@ module Omise
     end
   end
 
-  # Card-specific verifier for charge.complete events. Omise webhooks are not
-  # signed, so fulfillment must use this independently retrieved charge.
+  # Card-specific verifier for charge.complete events. Fulfillment must use the
+  # independently retrieved charge even when webhook signatures are enabled.
   class CardVerifier
     def initialize(@client : Client)
     end
@@ -816,6 +878,40 @@ module Omise
     private def validate_card_shape(context : String, charge : Charge, card : Card) : Nil
       unless card.object == "card" && !card.id.strip.empty? && charge.source.nil?
         raise VerificationError.new("#{context} charge has an invalid card shape")
+      end
+    end
+  end
+
+  # Verifies a TrueMoney JumpApp terminal event against the authoritative
+  # charge. Returning from the wallet app is not evidence of payment.
+  class TrueMoneyJumpAppVerifier
+    def initialize(@client : Client)
+    end
+
+    def verify(event : Event) : Charge
+      unless {"charge.complete", "charge.expire"}.includes?(event.key)
+        raise VerificationError.new("expected a terminal TrueMoney charge event, got #{event.key}")
+      end
+      webhook = event.charge
+      webhook_source = webhook.truemoney_jumpapp_source
+      raise VerificationError.new("webhook charge is not TrueMoney JumpApp") unless webhook_source
+
+      remote = @client.retrieve_charge(webhook.id)
+      compare("charge ID", webhook.id, remote.id)
+      compare("amount", webhook.amount, remote.amount)
+      compare("currency", webhook.currency, remote.currency)
+      remote_source = remote.truemoney_jumpapp_source
+      raise VerificationError.new("retrieved charge is not TrueMoney JumpApp") unless remote_source
+      compare("source ID", webhook_source.id, remote_source.id)
+      unless remote.successful? || remote.failed? || remote.expired?
+        raise VerificationError.new("retrieved TrueMoney charge is not terminal (paid=#{remote.paid}, status=#{remote.status})")
+      end
+      remote
+    end
+
+    private def compare(label : String, webhook : T, remote : T) : Nil forall T
+      unless webhook == remote
+        raise VerificationError.new("#{label} mismatch between webhook and retrieved charge")
       end
     end
   end
