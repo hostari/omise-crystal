@@ -1,10 +1,12 @@
 require "base64"
+require "crypto/subtle"
 require "http/client"
 require "json"
+require "openssl/hmac"
 require "uri"
 
 module Omise
-  VERSION     = "0.4.0"
+  VERSION     = "0.5.0"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -86,6 +88,52 @@ module Omise
   class VerificationError < Error
   end
 
+  # Raised when an Omise webhook signature is missing, malformed, stale, or
+  # does not match the raw request body.
+  class SignatureVerificationError < VerificationError
+  end
+
+  module WebhookSignature
+    DEFAULT_TOLERANCE = 5.minutes
+
+    # Verifies Omise's HMAC-SHA256 signature over `<timestamp>.<raw body>`.
+    # The webhook secret displayed by Omise is Base64 encoded. During secret
+    # rotation Omise can send multiple comma-separated signatures; any valid
+    # signature is accepted.
+    def self.verify!(raw_body : String, signature_header : String,
+                     timestamp_header : String, secret : String,
+                     now : Time = Time.utc,
+                     tolerance : Time::Span = DEFAULT_TOLERANCE) : Nil
+      raise SignatureVerificationError.new("webhook signature must not be empty") if signature_header.strip.empty?
+      raise SignatureVerificationError.new("webhook signature timestamp must not be empty") if timestamp_header.strip.empty?
+      raise SignatureVerificationError.new("webhook signature tolerance must be positive") unless tolerance > Time::Span.zero
+
+      timestamp = timestamp_header.to_i64?
+      raise SignatureVerificationError.new("webhook signature timestamp is malformed") unless timestamp
+      if (now.to_unix - timestamp).abs > tolerance.total_seconds
+        raise SignatureVerificationError.new("webhook signature timestamp is outside the allowed tolerance")
+      end
+
+      key = Base64.decode(secret)
+      raise SignatureVerificationError.new("webhook secret is invalid") if key.empty?
+      expected = OpenSSL::HMAC.digest(
+        OpenSSL::Algorithm::SHA256,
+        key,
+        "#{timestamp_header}.#{raw_body}"
+      )
+
+      matched = signature_header.split(',').any? do |value|
+        candidate = value.strip
+        candidate = candidate.split('=', 2).last if candidate.starts_with?("v1=")
+        decoded = candidate.hexbytes?
+        decoded && Crypto::Subtle.constant_time_compare(decoded, expected)
+      end
+      raise SignatureVerificationError.new("webhook signature does not match") unless matched
+    rescue ex : Base64::Error
+      raise SignatureVerificationError.new("webhook secret is invalid")
+    end
+  end
+
   private struct ErrorEnvelope
     include JSON::Serializable
 
@@ -131,6 +179,8 @@ module Omise
     Successful
     AuthorizationRequired
     Failed
+    Expired
+    Reversed
     Pending
   end
 
@@ -143,9 +193,15 @@ module Omise
     getter currency : String
     getter paid : Bool
     getter authorized : Bool?
+    getter expired : Bool?
+    getter reversed : Bool?
     getter status : String
     getter source : Source?
     getter card : Card?
+    getter customer : String?
+    getter schedule : String?
+    getter expires_at : String?
+    getter paid_at : String?
     @[JSON::Field(key: "authorize_uri")]
     @raw_authorize_uri : String?
     getter return_uri : String?
@@ -157,13 +213,25 @@ module Omise
       !!promptpay_source
     end
 
+    def source_type?(type : String) : Bool
+      source.try(&.type) == type
+    end
+
+    def source_of_type(type : String) : Source?
+      value = source
+      value if value && value.type == type
+    end
+
+    def source_of_type!(type : String) : Source
+      source_of_type(type) || raise ResponseError.new("charge #{id} has no #{type} source")
+    end
+
     def card? : Bool
       !card.nil?
     end
 
     def promptpay_source : Source?
-      value = source
-      value if value && value.type == "promptpay"
+      source_of_type("promptpay")
     end
 
     def promptpay_source! : Source
@@ -186,7 +254,21 @@ module Omise
       status == "failed"
     end
 
+    def expired? : Bool
+      expired == true || status == "expired"
+    end
+
+    def reversed? : Bool
+      reversed == true || status == "reversed"
+    end
+
+    def terminal? : Bool
+      successful? || failed? || expired? || reversed?
+    end
+
     def result : ChargeResult
+      return ChargeResult::Reversed if reversed?
+      return ChargeResult::Expired if expired?
       return ChargeResult::Successful if successful?
       return ChargeResult::AuthorizationRequired if authorization_required?
       return ChargeResult::Failed if failed?
@@ -199,9 +281,10 @@ module Omise
       @raw_authorize_uri.try do |value|
         uri = URI.parse(value)
         valid_path = uri.path.starts_with?("/payments/") && uri.path.size > "/payments/".size
-        unless uri.scheme.try(&.downcase) == "https" && uri.host.try(&.downcase) == "api.omise.co" &&
+        provider_host = {"api.omise.co", "pay.omise.co"}.includes?(uri.host.try(&.downcase) || "")
+        unless uri.scheme.try(&.downcase) == "https" && provider_host &&
                !uri.user && !uri.password && (!uri.port || uri.port == 443) && valid_path
-          raise ResponseError.new("charge authorization URL must be HTTPS on exact api.omise.co with a /payments/... path")
+          raise ResponseError.new("charge authorization URL must be HTTPS on an exact Omise payment host with a /payments/... path")
         end
         uri
       end
@@ -468,7 +551,7 @@ module Omise
     private def validate_return_uri(value : String, label : String) : Nil
       uri = URI.parse(value)
       scheme = uri.scheme.try(&.downcase)
-      host = uri.host.try(&.downcase)
+      host = uri.host.try { |value| value.downcase.lstrip('[').rstrip(']') }
       raise ArgumentError.new("#{label} must include a host") if host.nil? || host.try(&.empty?)
       raise ArgumentError.new("#{label} must not include userinfo") if uri.user || uri.password
 

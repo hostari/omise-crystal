@@ -86,7 +86,7 @@ end
 
 `create_card_charge` posts `amount`, `currency`, and `card` to the core `/charges` endpoint using secret-key Basic authentication. `description`, `metadata[...]`, and `return_uri` are optional. Input is validated before transport. Return URLs must use HTTPS, except that HTTP is accepted for the loopback development hosts `localhost`, `127.0.0.1`, and `::1`. A returned authorization URL is accepted only when it is HTTPS on the exact `api.omise.co` host, uses the default port, has no userinfo, and has a non-root `/payments/...` path.
 
-`Omise::Charge` supports nullable `source`, `card`, and string `metadata` fields. Use `promptpay?`, `card?`, `promptpay_source`, `promptpay_source!`, and `card!` rather than assuming either payment instrument is present. Lifecycle helpers include `successful?`, `authorization_required?`, `failed?`, and the typed `result`; failure details are available as `failure_code` and `failure_message`.
+`Omise::Charge` supports nullable `source`, `card`, customer/schedule IDs, lifecycle timestamps, and string `metadata` fields. Use `source_type?`, `source_of_type`, `source_of_type!`, `promptpay?`, `card?`, and the typed instrument helpers rather than assuming either payment instrument is present. Lifecycle helpers include `successful?`, `authorization_required?`, `failed?`, `expired?`, `reversed?`, `terminal?`, and the typed `result`; failure details are available as `failure_code` and `failure_message`.
 
 ## Create a PromptPay charge
 
@@ -145,10 +145,17 @@ A custom `Omise::Transport` can still be injected for tests or specialized netwo
 
 ## Verify a webhook
 
-Parse the raw webhook body, then retrieve and verify the charge through Omise:
+Verify the signature over the unmodified request body, parse it, then retrieve and verify the charge through Omise:
 
 ```crystal
-event = Omise::Event.parse(request.body.not_nil!.gets_to_end)
+raw_body = request.body.not_nil!.gets_to_end
+Omise::WebhookSignature.verify!(
+  raw_body,
+  request.headers["Omise-Signature"],
+  request.headers["Omise-Signature-Timestamp"],
+  ENV["OMISE_WEBHOOK_SECRET"]
+)
+event = Omise::Event.parse(raw_body)
 verified_charge = Omise::Verifier.new(client).verify(event) # PromptPay
 # Or, for a card order:
 verified_card_charge = Omise::CardVerifier.new(client).verify(event)
@@ -162,7 +169,9 @@ Omise sends the affected charge directly in the event's `data` field. Both `even
 
 ### Webhook security and idempotency
 
-**Omise webhooks do not carry a cryptographic signature. Never trust the webhook body by itself.** Always retrieve the charge from Omise before trusting `paid` or `status`; both `Omise::Verifier` and `Omise::CardVerifier` do this. Retrieval proves what Omise currently reports, but does not prove that the charge belongs to the order named by your route or session.
+When webhook signing is enabled in the Omise dashboard, `Omise::WebhookSignature.verify!` validates the current HMAC-SHA256 protocol, accepts comma-separated signatures during secret rotation, and rejects timestamps outside a five-minute replay window by default. Pass the exact raw request bytes; parsing or re-serializing first changes the signed payload. The dashboard secret is expected in its documented Base64 form.
+
+Always retrieve the charge from Omise before trusting `paid` or `status`; both `Omise::Verifier` and `Omise::CardVerifier` do this. Signature verification authenticates delivery, while retrieval confirms the provider's current state. Neither proves that the charge belongs to the order named by your route or session.
 
 Your application must additionally:
 
@@ -179,6 +188,7 @@ Your application must additionally:
 - `Omise::TransportError` reports transport safety failures such as an oversized API response.
 - `Omise::ResponseError` reports malformed or semantically inconsistent API/webhook JSON or a missing QR URI.
 - `Omise::VerificationError` reports rejected webhook verification.
+- `Omise::SignatureVerificationError` reports missing, malformed, stale, or mismatched webhook signatures.
 
 ## Development
 
