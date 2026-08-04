@@ -59,6 +59,22 @@ private def truemoney_charge_json(id = "chrg_tm", source_id = "src_tm", amount =
   )
 end
 
+private def customer_json(id = "cust_test_customer", card_id = "card_test_customer",
+                          email = "buyer@example.com") : String
+  %({"object":"customer","id":"#{id}","email":"#{email}","description":"GamesSite billing","default_card":"#{card_id}","cards":{"object":"list","data":[#{card_json(card_id)}],"total":1,"limit":20,"offset":0},"metadata":{"user_id":"42"}})
+end
+
+private def customer_charge_json(id = "chrg_test_renewal", customer_id = "cust_test_customer",
+                                 card_id = "card_test_customer", amount = 100_00_i64,
+                                 paid = true, status = "successful",
+                                 authorize_uri : String? = nil,
+                                 return_uri : String? = nil) : String
+  card_charge_json(id, card_id, amount, "THB", paid, status, authorize_uri, return_uri).sub(
+    %("source":null),
+    %("customer":"#{customer_id}","source":null)
+  )
+end
+
 private def event_json(charge = charge_json, key = "charge.complete") : String
   %({"id":"evnt_test","object":"event","key":"#{key}","data":#{charge}})
 end
@@ -311,6 +327,122 @@ describe Omise::Client do
     params["return_uri"].should eq("https://merchant.example/truemoney-return")
     params["description"].should eq("Order #42")
     params["metadata[order_id]"].should eq("42")
+  end
+
+  it "creates, retrieves, and adds reusable customer cards" do
+    transport = FakeTransport.new
+    transport.enqueue(200, customer_json)
+    transport.enqueue(200, customer_json)
+    transport.enqueue(200, customer_json(card_id: "card_test_new"))
+    client = Omise::Client.new("pk", "sk", transport: transport)
+
+    created = client.create_customer(
+      token: "tokn_test_browser",
+      email: "buyer@example.com",
+      description: "GamesSite billing",
+      metadata: {"user_id" => "42"}
+    )
+    created.default_card!.should eq("card_test_customer")
+    create_params = URI::Params.parse(transport.requests[0].body.not_nil!)
+    create_params["card"].should eq("tokn_test_browser")
+    create_params["metadata[user_id]"].should eq("42")
+
+    retrieved = client.retrieve_customer("cust_test_customer")
+    retrieved.id.should eq("cust_test_customer")
+    transport.requests[1].method.should eq("GET")
+    transport.requests[1].uri.path.should eq("/customers/cust_test_customer")
+
+    updated = client.add_customer_card(customer_id: "cust_test_customer", token: "tokn_test_new")
+    updated.default_card!.should eq("card_test_new")
+    transport.requests[2].method.should eq("PATCH")
+    URI::Params.parse(transport.requests[2].body.not_nil!)["card"].should eq("tokn_test_new")
+  end
+
+  it "creates attended and merchant-initiated customer card charges" do
+    transport = FakeTransport.new
+    transport.enqueue(200, customer_charge_json(
+      paid: false,
+      status: "pending",
+      authorize_uri: "https://api.omise.co/payments/paym_test/authorize",
+      return_uri: "https://merchant.example/card-return"
+    ))
+    transport.enqueue(200, customer_charge_json)
+    client = Omise::Client.new("pk", "sk", transport: transport)
+
+    first = client.create_customer_card_charge(
+      customer_id: "cust_test_customer",
+      card_id: "card_test_customer",
+      amount: 100_00_i64,
+      return_uri: "https://merchant.example/card-return",
+      metadata: {"invoice_id" => "invoice-1"}
+    )
+    first.authorization_required?.should be_true
+    first_params = URI::Params.parse(transport.requests[0].body.not_nil!)
+    first_params["customer"].should eq("cust_test_customer")
+    first_params["card"].should eq("card_test_customer")
+    first_params["transaction_indicator"].should eq("CIT")
+    first_params.has_key?("recurring_reason").should be_false
+
+    renewal = client.create_recurring_card_charge(
+      customer_id: "cust_test_customer",
+      amount: 100_00_i64,
+      first_charge: "chrg_test_first",
+      metadata: {"invoice_id" => "invoice-2"}
+    )
+    renewal.successful?.should be_true
+    renewal_params = URI::Params.parse(transport.requests[1].body.not_nil!)
+    renewal_params["transaction_indicator"].should eq("MIT")
+    renewal_params["recurring_reason"].should eq("standing_order")
+    renewal_params["first_charge"].should eq("chrg_test_first")
+    renewal_params.has_key?("card").should be_false
+  end
+
+  it "rejects malformed customer card input before transport" do
+    transport = FakeTransport.new
+    client = Omise::Client.new("pk", "sk", transport: transport)
+    expect_raises(ArgumentError, /token/) { client.create_customer(token: "card number") }
+    expect_raises(ArgumentError, /customer ID/) { client.retrieve_customer("../customer") }
+    expect_raises(ArgumentError, /card ID/) do
+      client.create_customer_card_charge(customer_id: "cust_test_customer", card_id: "card_other-UPPER", amount: 100_i64)
+    end
+    expect_raises(ArgumentError, /transaction_indicator/) do
+      client.create_customer_card_charge(customer_id: "cust_test_customer", amount: 100_i64, transaction_indicator: "server")
+    end
+    expect_raises(ArgumentError, /recurring_reason is required/) do
+      client.create_customer_card_charge(customer_id: "cust_test_customer", amount: 100_i64, transaction_indicator: "MIT")
+    end
+    expect_raises(ArgumentError, /recurring_reason must/) do
+      client.create_recurring_card_charge(customer_id: "cust_test_customer", amount: 100_i64, recurring_reason: "monthly")
+    end
+    expect_raises(ArgumentError, /first_charge/) do
+      client.create_recurring_card_charge(customer_id: "cust_test_customer", amount: 100_i64, first_charge: "charge-one")
+    end
+    transport.requests.should be_empty
+  end
+
+  it "rejects inconsistent customer and customer-card responses" do
+    {
+      "object"       => customer_json.sub(%("object":"customer"), %("object":"charge")),
+      "ID"           => customer_json(id: "other"),
+      "cards object" => customer_json.sub(%("object":"list"), %("object":"card")),
+      "card ID"      => customer_json(card_id: "other"),
+      "default card" => customer_json.sub(%("default_card":"card_test_customer"), %("default_card":"card_test_missing")),
+    }.each do |field, response|
+      transport = FakeTransport.new
+      transport.enqueue(200, response)
+      expect_raises(Omise::ResponseError, /#{field}|customer ID is malformed/) do
+        Omise::Client.new("pk", "sk", transport: transport).create_customer(token: "tokn_test_browser")
+      end
+    end
+
+    transport = FakeTransport.new
+    transport.enqueue(200, customer_charge_json(customer_id: "cust_test_other"))
+    expect_raises(Omise::ResponseError, /customer ID/) do
+      Omise::Client.new("pk", "sk", transport: transport).create_recurring_card_charge(
+        customer_id: "cust_test_customer",
+        amount: 100_00_i64
+      )
+    end
   end
 
   it "validates TrueMoney limits and redirect inputs before transport" do

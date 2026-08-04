@@ -88,6 +88,38 @@ end
 
 `Omise::Charge` supports nullable `source`, `card`, customer/schedule IDs, lifecycle timestamps, and string `metadata` fields. Use `source_type?`, `source_of_type`, `source_of_type!`, `promptpay?`, `card?`, and the typed instrument helpers rather than assuming either payment instrument is present. Lifecycle helpers include `successful?`, `authorization_required?`, `failed?`, `expired?`, `reversed?`, `terminal?`, and the typed `result`; failure details are available as `failure_code` and `failure_message`.
 
+### Save a card and charge renewals
+
+Convert an unused browser token into an Omise customer before it is consumed by a direct charge:
+
+```crystal
+customer = client.create_customer(
+  token: browser_supplied_token,
+  email: current_user.email,
+  metadata: {"user_id" => current_user.id.to_s}
+)
+
+first_charge = client.create_customer_card_charge(
+  customer_id: customer.id,
+  amount: 10_000_i64,
+  return_uri: "https://merchant.example/payments/card-return",
+  metadata: {"invoice_id" => invoice.id.to_s}
+)
+```
+
+For an unattended renewal, send the stored first-charge ID so the provider can associate the recurring cycle:
+
+```crystal
+renewal = client.create_recurring_card_charge(
+  customer_id: customer.id,
+  amount: 10_000_i64,
+  first_charge: stored_first_charge_id,
+  metadata: {"invoice_id" => invoice.id.to_s}
+)
+```
+
+The renewal helper always sends `transaction_indicator=MIT` and defaults `recurring_reason` to `standing_order`; attended customer-card charges default to `CIT`. A specific reusable `card_id` can be supplied, or omitted to use the customer's default card. Use `add_customer_card` with a fresh browser token to add a replacement card. Store only provider customer/card identifiers and display-safe card fields—never raw card data.
+
 ## Create a PromptPay charge
 
 Amounts are integers in minor currency units (satang). PromptPay charges use THB.
