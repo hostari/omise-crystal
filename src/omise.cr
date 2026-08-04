@@ -6,7 +6,7 @@ require "openssl/hmac"
 require "uri"
 
 module Omise
-  VERSION     = "0.6.0"
+  VERSION     = "0.7.0"
   API_VERSION = "2019-05-29"
 
   # A successful transport response. Keeping transport separate makes the client
@@ -173,6 +173,32 @@ module Omise
     getter object : String
     getter brand : String?
     getter last_digits : String?
+  end
+
+  class CardList
+    include JSON::Serializable
+
+    getter object : String
+    getter data : Array(Card)
+    getter total : Int64?
+    getter limit : Int64?
+    getter offset : Int64?
+  end
+
+  class Customer
+    include JSON::Serializable
+
+    getter id : String
+    getter object : String
+    getter email : String?
+    getter description : String?
+    getter default_card : String?
+    getter cards : CardList
+    getter metadata : Hash(String, String)?
+
+    def default_card! : String
+      default_card || raise ResponseError.new("customer #{id} has no default card")
+    end
   end
 
   enum ChargeResult
@@ -439,6 +465,116 @@ module Omise
       charge
     end
 
+    # Creates an Omise customer and converts an unused browser token into a
+    # reusable card. Raw card details must never reach this client.
+    def create_customer(*, token : String, email : String? = nil,
+                        description : String? = nil,
+                        metadata : Hash(String, String)? = nil) : Customer
+      validate_token(token)
+      params = URI::Params.new
+      params.add("card", token)
+      params.add("email", email) if email
+      params.add("description", description) if description
+      append_metadata(params, metadata)
+
+      customer = post_form("/customers", params, @secret_key, Customer, "customer response")
+      validate_customer(customer, require_card: true)
+      customer
+    end
+
+    def retrieve_customer(id : String) : Customer
+      validate_customer_id(id)
+      response = perform("GET", "/customers/#{URI.encode_path_segment(id)}", @secret_key, nil, false)
+      customer = parse_response(response.body, Customer, "customer response")
+      validate_customer(customer)
+      validate_field("customer response", "ID", customer.id, id)
+      customer
+    end
+
+    # Adds a newly tokenized card to an existing customer. Omise determines the
+    # resulting default card according to the customer API's normal behavior.
+    def add_customer_card(*, customer_id : String, token : String) : Customer
+      validate_customer_id(customer_id)
+      validate_token(token)
+      params = URI::Params.new
+      params.add("card", token)
+      customer = post_form(
+        "/customers/#{URI.encode_path_segment(customer_id)}",
+        params,
+        @secret_key,
+        Customer,
+        "customer response",
+        method: "PATCH"
+      )
+      validate_customer(customer, require_card: true)
+      validate_field("customer response", "ID", customer.id, customer_id)
+      customer
+    end
+
+    # Charges a reusable card associated with an Omise customer. Use CIT for an
+    # attended first payment and MIT plus a recurring reason for renewals.
+    def create_customer_card_charge(*, customer_id : String, amount : Int64,
+                                    currency : String = "THB", card_id : String? = nil,
+                                    description : String? = nil,
+                                    metadata : Hash(String, String)? = nil,
+                                    return_uri : String? = nil,
+                                    transaction_indicator : String = "CIT",
+                                    recurring_reason : String? = nil,
+                                    first_charge : String? = nil) : Charge
+      validate_customer_id(customer_id)
+      validate_card_id(card_id) if card_id
+      raise ArgumentError.new("amount must be positive") unless amount > 0
+      normalized_currency = normalize_currency(currency)
+      validate_return_uri(return_uri, "return_uri") if return_uri
+      indicator = transaction_indicator.strip.upcase
+      unless {"CIT", "MIT"}.includes?(indicator)
+        raise ArgumentError.new("transaction_indicator must be CIT or MIT")
+      end
+      reason = recurring_reason.try(&.strip.downcase)
+      if reason && !{"unscheduled", "standing_order"}.includes?(reason)
+        raise ArgumentError.new("recurring_reason must be unscheduled or standing_order")
+      end
+      if indicator == "MIT" && reason.nil?
+        raise ArgumentError.new("recurring_reason is required for an MIT customer charge")
+      end
+      validate_charge_id(first_charge) if first_charge
+
+      params = URI::Params.new
+      params.add("amount", amount.to_s)
+      params.add("currency", normalized_currency)
+      params.add("customer", customer_id)
+      params.add("card", card_id) if card_id
+      params.add("description", description) if description
+      append_metadata(params, metadata)
+      params.add("return_uri", return_uri) if return_uri
+      params.add("transaction_indicator", indicator)
+      params.add("recurring_reason", reason) if reason
+      params.add("first_charge", first_charge) if first_charge
+
+      charge = post_form("/charges", params, @secret_key, Charge, "customer card charge response")
+      validate_customer_card_charge(charge, customer_id, card_id, amount, normalized_currency, return_uri)
+      charge
+    end
+
+    def create_recurring_card_charge(*, customer_id : String, amount : Int64,
+                                     currency : String = "THB", card_id : String? = nil,
+                                     description : String? = nil,
+                                     metadata : Hash(String, String)? = nil,
+                                     first_charge : String? = nil,
+                                     recurring_reason : String = "standing_order") : Charge
+      create_customer_card_charge(
+        customer_id: customer_id,
+        amount: amount,
+        currency: currency,
+        card_id: card_id,
+        description: description,
+        metadata: metadata,
+        transaction_indicator: "MIT",
+        recurring_reason: recurring_reason,
+        first_charge: first_charge
+      )
+    end
+
     # Creates a card charge from a single-use token produced in the browser by
     # Omise.js. Raw card details must never be sent to this backend client.
     def create_card_charge(*, token : String, amount : Int64, currency : String = "THB",
@@ -484,8 +620,9 @@ module Omise
 
     private def post_form(path : String, params : URI::Params, key : String,
                           type : T.class, context : String,
-                          extra_headers : HTTP::Headers = HTTP::Headers.new) : T forall T
-      response = perform("POST", path, key, params.to_s, true, extra_headers)
+                          extra_headers : HTTP::Headers = HTTP::Headers.new,
+                          method : String = "POST") : T forall T
+      response = perform(method, path, key, params.to_s, true, extra_headers)
       parse_response(response.body, type, context)
     end
 
@@ -583,6 +720,80 @@ module Omise
         raise ResponseError.new("failed card charge must not be paid") if charge.paid
       else
         raise ResponseError.new("card charge response has unsupported lifecycle (paid=#{charge.paid}, status=#{charge.status})")
+      end
+    end
+
+    private def validate_customer_card_charge(charge : Charge, customer_id : String,
+                                              card_id : String?, amount : Int64,
+                                              currency : String, return_uri : String?) : Nil
+      validate_field("customer card charge response", "object", charge.object, "charge")
+      validate_field("customer card charge response", "amount", charge.amount, amount)
+      validate_field("customer card charge response", "currency", charge.currency.upcase, currency)
+      validate_field("customer card charge response", "customer ID", charge.customer || "", customer_id)
+      raise ResponseError.new("customer card charge response source must be null") if charge.source
+      card = charge.card!
+      validate_field("customer card charge response", "card object", card.object, "card")
+      validate_field("customer card charge response", "card ID", card.id, card_id) if card_id
+      raise ResponseError.new("customer card charge response card ID must not be empty") if card.id.strip.empty?
+      if return_uri && charge.return_uri
+        validate_field("customer card charge response", "return_uri", charge.return_uri, return_uri)
+      end
+      charge.authorization_uri
+    end
+
+    private def validate_customer(customer : Customer, require_card : Bool = false) : Nil
+      validate_field("customer response", "object", customer.object, "customer")
+      validate_customer_id(customer.id, ResponseError)
+      validate_field("customer response", "cards object", customer.cards.object, "list")
+      customer.cards.data.each do |card|
+        validate_field("customer response", "card object", card.object, "card")
+        validate_card_id(card.id, ResponseError)
+      end
+      if require_card
+        default_card = customer.default_card!
+        validate_card_id(default_card, ResponseError)
+        unless customer.cards.data.any? { |card| card.id == default_card }
+          raise ResponseError.new("customer response default card is absent from cards list")
+        end
+      end
+    end
+
+    private def append_metadata(params : URI::Params, metadata : Hash(String, String)?) : Nil
+      metadata.try &.each do |key, value|
+        raise ArgumentError.new("metadata keys must not be empty") if key.strip.empty?
+        params.add("metadata[#{key}]", value)
+      end
+    end
+
+    private def normalize_currency(currency : String) : String
+      normalized = currency.strip.upcase
+      unless normalized.matches?(/\A[A-Z]{3}\z/)
+        raise ArgumentError.new("currency must be a three-letter ISO currency code")
+      end
+      normalized
+    end
+
+    private def validate_token(token : String) : Nil
+      unless token.matches?(/\Atokn_[A-Za-z0-9_]+\z/)
+        raise ArgumentError.new("token must be a valid single-use Omise card token")
+      end
+    end
+
+    private def validate_customer_id(id : String, error = ArgumentError) : Nil
+      unless id.matches?(/\Acust(?:_test)?_[a-z0-9]+\z/)
+        raise error.new("customer ID is malformed")
+      end
+    end
+
+    private def validate_card_id(id : String, error = ArgumentError) : Nil
+      unless id.matches?(/\Acard(?:_test)?_[a-z0-9]+\z/)
+        raise error.new("card ID is malformed")
+      end
+    end
+
+    private def validate_charge_id(id : String, error = ArgumentError) : Nil
+      unless id.matches?(/\Achrg(?:_test)?_[a-z0-9]+\z/)
+        raise error.new("first_charge ID is malformed")
       end
     end
 
