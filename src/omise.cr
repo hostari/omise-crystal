@@ -829,7 +829,9 @@ module Omise
       raise ArgumentError.new("#{label} must not include userinfo") if uri.user || uri.password
 
       secure = scheme == "https" && (uri.port.nil? || uri.port == 443)
-      loopback = scheme == "http" && {"localhost", "127.0.0.1", "::1"}.includes?(host)
+      loopback_host = host == "localhost" || host.try(&.ends_with?(".localhost")) ||
+                      {"127.0.0.1", "::1"}.includes?(host)
+      loopback = scheme == "http" && loopback_host
       unless secure || loopback
         raise ArgumentError.new("#{label} must use HTTPS (HTTP is allowed only for loopback development hosts)")
       end
