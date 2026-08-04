@@ -216,7 +216,7 @@ verified_truemoney_charge = Omise::TrueMoneyJumpAppVerifier.new(client).verify(e
 
 Omise sends the affected charge directly in the event's `data` field. Both `event.data` and the convenience method `event.charge` return that charge.
 
-`Omise::Verifier` requires `charge.complete`, requires PromptPay, retrieves `GET /charges/:id` with the secret key, compares charge ID, amount, currency, and source ID with the webhook, then requires the retrieved charge to have `paid == true` and `status == "successful"`. `Omise::CardVerifier` also retrieves card events authoritatively and compares the card ID, but accepts either a successful or failed terminal card charge so applications can reconcile 3DS declines and unknown outcomes; nonterminal card charges are rejected.
+`Omise::Verifier` requires `charge.complete`, requires PromptPay, retrieves `GET /charges/:id` with the secret key, compares charge ID, amount, currency, and source ID with the webhook, then requires the retrieved charge to have `paid == true` and `status == "successful"`. `Omise::CardVerifier` accepts `charge.create` (needed for successful non-3DS cards) and `charge.complete`, retrieves card events authoritatively, and compares the card ID. It accepts either a successful or failed terminal card charge so applications can reconcile 3DS declines and unknown outcomes; nonterminal card charges are rejected.
 
 ### Webhook security and idempotency
 

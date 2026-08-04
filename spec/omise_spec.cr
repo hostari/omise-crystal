@@ -927,6 +927,15 @@ describe Omise::Verifier do
 end
 
 describe Omise::CardVerifier do
+  it "retrieves a successful non-3DS charge.create event" do
+    transport = FakeTransport.new
+    transport.enqueue(200, card_charge_json)
+    verified = Omise::CardVerifier.new(Omise::Client.new("pk", "sk", transport: transport)).verify(
+      Omise::Event.parse(event_json(card_charge_json, "charge.create"))
+    )
+    verified.successful?.should be_true
+  end
+
   it "retrieves and verifies matching terminal card charge data" do
     [
       card_charge_json,
